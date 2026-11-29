@@ -35,7 +35,7 @@ Devolvé SOLO el diff unificado válido sin bloques de código markdown, solo el
 """.strip()
 
         payload = {
-            "model": settings.default_model,
+            "model": settings.MODEL_NAME,
             "messages": [
                 {
                     "role": "system",
