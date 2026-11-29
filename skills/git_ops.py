@@ -107,9 +107,9 @@ class GitOperations:
         token: str = None,
     ) -> dict:
         """Abre un Pull Request en GitHub mediante la API REST oficial."""
-        gh_token = token or os.getenv("GITHUB_TOKEN", "")
+        gh_token = token or os.getenv("GH_TOKEN", "")
         if not gh_token:
-            return {"status": "error", "error": "GITHUB_TOKEN no configurado."}
+            return {"status": "error", "error": "GH_TOKEN no configurado."}
 
         api_url = f"https://api.github.com/repos/{repo_slug}/pulls"
         headers = {"Authorization": f"Bearer {gh_token}"}
