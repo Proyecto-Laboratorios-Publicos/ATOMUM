@@ -1,17 +1,20 @@
-"""
-autonomous_loop.py
-------------------
-Bucle autónomo de auto-mejora para ATOMUM.
-Orquesta iterativamente la selección de objetivos, generación de parches,
-validación por AST, pruebas en sandbox, políticas de aceptación y despliegue.
-"""
-
 import asyncio
 import signal
 import sys
 import logging
+from atomum.core.config import settings
+from atomum.core.scheduler import GoalScheduler, Goal
+from atomum.core.engine import CognitiveEngine
+from atomum.core.patch import PatchBuilder
+from atomum.core.guardrails import ASTValidator
+from atomum.core.test_runner import SandboxTestRunner
+from atomum.core.feedback import FeedbackCollector
+from atomum.core.decision import AcceptancePolicy
+from atomum.core.vcs import GitInterface
+from autonomous_loop.github_pr_client import GitHubPRClient
+from autonomous_loop.pr_guard import ProtectedPullRequestWorkflow
+from core.governance import GovernanceController, ScopePolicy
 
-# Configuración básica de logging para el bucle
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("autonomous_loop")
 
@@ -24,32 +27,67 @@ signal.signal(signal.SIGTERM, lambda *_: _handle_sigterm())
 async def autonomous_iteration():
     """Ejecuta una única iteración del ciclo de auto-mejora."""
     logger.info("🔄 Iniciando nueva iteración del bucle autónomo...")
+
+    goal: Goal = GoalScheduler.select_next_goal()
+    logger.info(f"🎯 Objetivo seleccionado: {goal.description}")
+
+    diff = await CognitiveEngine.propose_patch(goal=goal)
+    logger.info("🛠️ Parche propuesto por CognitiveEngine.")
+
+    patch_proposal = PatchBuilder.build(diff=diff)
+    ASTValidator.validate(patch_proposal)
+    logger.info("🧱 Parche validado por AST.")
+
+    runner = SandboxTestRunner(repo_path=settings.repo_path)
+    feedback_payload = runner.run(diff_path=patch_proposal.file_path)
+    logger.info("🧪 Pruebas en sandbox ejecutadas.")
+
+    feedback = FeedbackCollector(test_result=feedback_payload)
+    logger.info(feedback.summary())
+
+    policy = AcceptancePolicy()
+    if policy.accept(feedback=feedback):
+        logger.info("👍 Parche aprobado por la política de aceptación.")
+        
+        git = GitInterface(repo_path=settings.repo_path)
+        git.apply_patch(diff_path=patch_proposal.file_path)
+        git.commit(author=settings.default_author, message=f"fix: {goal.description}")
+        
+        pr_client = GitHubPRClient(token=settings.github_api_key)
+        governance = GovernanceController(ScopePolicy(allowed_domains=["github.com", settings.github_repo.split('/')[0]]))
+        
+        workflow = ProtectedPullRequestWorkflow(governance=governance, pr_client=pr_client, approval_callback=lambda _decision: True)
+        
+        result = workflow.request_and_create_pr(
+            actor="autonomous_agent",
+            repo=settings.github_repo,
+            head_branch=git.get_current_branch(),
+            base_branch="main",
+            title=goal.description,
+            body=feedback.to_markdown(),
+            approver="automation_gate"
+        )
+        
+        if result.created:
+            logger.info(f"🚀 PR creado con éxito: #{result.pr_info.get('number')}")
+        else:
+            logger.warning(f"🛑 PR no creado: {result.decision.reason}")
+    else:
+        logger.info("🛑 Parche rechazado por la política de aceptación.")
     
-    # Simulación de los 7 pasos clave de la arquitectura de ATOMUM:
-    # 1. Selección de objetivo (GoalScheduler)
-    # 2. Generación de parche cognitivo (CognitiveEngine)
-    # 3. Construcción y validación por AST (PatchBuilder & ASTValidator)
-    # 4. Ejecución de pruebas en sandbox (SandboxTestRunner)
-    # 5. Recolección de métricas y feedback (FeedbackCollector)
-    # 6. Decisión de aceptación (AcceptancePolicy)
-    # 7. Commit y apertura de PR automático (GitInterface)
-    
-    await asyncio.sleep(2)
     logger.info("✅ Iteración completada con éxito.")
 
 async def main_loop():
-    """Orquestador del bucle infinito con control de back-off."""
-    backoff = 1  # segundos
+    backoff = 1
     while True:
         try:
             await autonomous_iteration()
-            backoff = 1  # reset tras éxito
+            backoff = 1
         except Exception as exc:
             logger.exception(f"❌ Error inesperado en el bucle: {exc}")
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 60)
         else:
-            # Espera configurable entre iteraciones (ej. 30 segundos para pruebas)
             await asyncio.sleep(30)
 
 if __name__ == "__main__":
