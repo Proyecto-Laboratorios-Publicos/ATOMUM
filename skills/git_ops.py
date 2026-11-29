@@ -75,10 +75,10 @@ class GitOperations:
             return False
 
     def push_branch(self, branch_name: str, token: str = None) -> bool:
-        """Sube la rama de propuesta al remoto origin autenticando mediante GITHUB_TOKEN."""
+        """Sube la rama de propuesta al remoto origin autenticando mediante GH_TOKEN."""
         if not self.repo or branch_name in ("main", "master"):
             return False
-        gh_token = token or os.getenv("GITHUB_TOKEN", "")
+        gh_token = token or os.getenv("GH_TOKEN", "")
         try:
             origin = self.repo.remote(name="origin")
             original_url = origin.url
