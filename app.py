@@ -329,19 +329,21 @@ with tab_self_improve:
 
     st.markdown("---")
     if pr_guard_ui_available and render_protected_pr_section is not None:
-        if GitHubPRClient is not None and os.getenv("GITHUB_TOKEN"):
-            pr_client = GitHubPRClient()
+            pr_client = None
+            if GitHubPRClient is not None and os.getenv("GITHUB_TOKEN"):
+                pr_client = GitHubPRClient()
+            else:
+                if not os.getenv("GITHUB_TOKEN"):
+                    st.warning(
+                        "⚠️ No se detectó `GITHUB_TOKEN`: PR Guard operará en modo simulación (`_DryRunPullRequestClient`)."
+                    )
+                pr_client = _DryRunPullRequestClient()
+
+            render_protected_pr_section(pr_client=pr_client)
         else:
-            if not os.getenv("GITHUB_TOKEN"):
-                st.warning(
-                    "⚠️ No se detectó `GITHUB_TOKEN`: PR Guard operará en modo simulación (`_DryRunPullRequestClient`)."
-                )
-            pr_client = _DryRunPullRequestClient()
-        render_protected_pr_section(pr_client=pr_client)
-    else:
-        st.info(
-            "💡 Subí `autonomous_loop/pr_guard.py` y `autonomous_loop/pr_ui_helper.py` para activar el control visual de aprobación humana (HITL) sobre PRs."
-        )
+            st.info(
+                "💡 Subí `autonomous_loop/pr_guard.py` y `autonomous_loop/pr_ui_helper.py` para activar el control visual de aprobación humana (HITL) sobre PRs."
+            )
 
 # -----------------------------------------------------------------
 # PESTAÑA 3: Escáner de Puertos TCP (Security Suite)
