@@ -3,7 +3,7 @@ import signal
 import sys
 import logging
 from atomum.core.config import settings
-from atomum.core.scheduler import GoalScheduler, Goal
+from autonomous_loop.core.scheduler import GoalScheduler, Goal
 from atomum.core.engine import CognitiveEngine
 from atomum.core.patch import PatchBuilder
 from atomum.core.guardrails import ASTValidator
