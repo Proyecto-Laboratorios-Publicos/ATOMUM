@@ -7,9 +7,9 @@ class GitHubPRClient:
 
     def __init__(self, token: str | None = None):
         # Intentamos obtener el token del entorno si no se proporciona
-        self.token = token or os.getenv("GITHUB_TOKEN")
+        self.token = token or os.getenv("GH_TOKEN")
         if not self.token:
-            raise ValueError("Se requiere un GITHUB_TOKEN para autenticar con la API de GitHub.")
+            raise ValueError("Se requiere un GH_TOKEN para autenticar con la API de GitHub.")
         self.base_url = "https://api.github.com"
 
     def create_pull_request(
