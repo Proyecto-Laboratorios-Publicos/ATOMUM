@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 from typing import Any, Literal
-
+from atomum.core.config import settings
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
@@ -225,7 +225,7 @@ def _llm_report(
         from groq import Groq  # type: ignore
 
         client = Groq(api_key=api_key)
-        model = os.getenv("GROQ_REPORT_AGENT_MODEL", "openai/gpt-oss-120b)
+        model = settings.default_model
         system_prompt = (
             "Eres el Report Agent de ATOMUM. Consolidas directiva, target, plan, errores "
             "y reportes de los demás agentes en un informe final claro y accionable. "
