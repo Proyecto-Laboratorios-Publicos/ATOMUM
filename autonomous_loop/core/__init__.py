@@ -5,6 +5,7 @@ from .engine import CognitiveEngine
 from .guardrails import SecurityPolicy, ASTValidator
 from .patch import PatchProposal, PatchBuilder
 from .scheduler import Goal, GoalScheduler
+from .test_runner import SandboxTestRunner
 
 __all__ = [
     "AcceptanceCriteria",
@@ -16,4 +17,5 @@ __all__ = [
     "PatchProposal",
     "PatchBuilder",
     "Goal",
-    "GoalScheduler"
+    "GoalScheduler",
+    "SandboxTestRunner"    
