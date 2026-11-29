@@ -86,8 +86,9 @@ def execute_staged_pr_with_approval(
     workflow = ProtectedPullRequestWorkflow(
         governance=governance,
         pr_client=pr_client,
-        approval_callback=lambda _decision: True,
+        approval_callback=lambda _decision: approved,
     )
+
     result = workflow.request_and_create_pr(
         actor=proposal["actor"],
         repo=proposal["repo"],
@@ -100,15 +101,14 @@ def execute_staged_pr_with_approval(
     )
 
     history = st.session_state.setdefault("pr_guard_history", [])
-    history.append(
-        {
-            "created": result.created,
-            "status": result.status,
-            "code": result.error_code,
-            "reason": result.decision.reason,
-            "pr_info": result.pr_info,
-        }
-    )
+    history.append({
+        "created": result.created,
+        "status": result.status,
+        "code": result.error_code,
+        "reason": result.decision.reason,
+        "pr_info": result.pr_info,
+    })
+
     st.session_state.pop("pending_pr_proposal", None)
     return result
 
