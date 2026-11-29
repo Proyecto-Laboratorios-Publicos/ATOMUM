@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 from typing import Any, Literal
-
+from atomum.core.config import settings
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
@@ -188,7 +188,7 @@ def _llm_critique(
         from groq import Groq  # type: ignore
 
         client = Groq(api_key=api_key)
-        model = os.getenv("GROQ_CRITIC_MODEL", "openai/gpt-oss-120b")
+        model = settings.default_model
         system_prompt = (
             "Eres el agente Critic de ATOMUM. Evalúas directiva, target, plan, errores "
             "y hallazgos de los demás agentes para dar una crítica honesta y accionable. "
