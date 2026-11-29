@@ -1,7 +1,7 @@
 import subprocess
 import pathlib
 import json
-from utils.logger import logger
+from core.logger import logger
 
 
 class SandboxTestRunner:
