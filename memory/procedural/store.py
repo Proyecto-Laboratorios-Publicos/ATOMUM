@@ -1,7 +1,7 @@
 import json
 import logging
 import os
-from typing Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 import httpx
 import psycopg2
 from psycopg2.extras import Json
