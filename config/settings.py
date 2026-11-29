@@ -1,12 +1,7 @@
-"""settings.py
-----------------
-Configuración centralizada y segura de ATOMUM utilizando Pydantic.
-Permite un inicio degradado seguro si faltan credenciales externas.
-"""
+from __future__ import annotations
 from typing import Optional
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
 
 class Settings(BaseSettings):
     # Claves sensibles protegidas con SecretStr; opcionales para evitar bloqueos en el arranque
@@ -18,7 +13,7 @@ class Settings(BaseSettings):
         default="openai/gpt-oss-120b",
         description="Modelo LLM predeterminado",
     )
-
+    
     # Parámetros operativos del núcleo
     DEBUG_MODE: bool = Field(
         default=False,
@@ -29,7 +24,7 @@ class Settings(BaseSettings):
         gt=0,
         description="Límite máximo de tokens por respuesta",
     )
-
+    
     # Configuración de base de datos en la nube (Redis)
     UPSTASH_REDIS_REST_URL: Optional[str] = Field(
         default=None,
@@ -38,6 +33,12 @@ class Settings(BaseSettings):
     UPSTASH_REDIS_REST_TOKEN: Optional[SecretStr] = Field(
         default=None,
         description="Token de autenticación para Redis desde secretos de GitHub",
+    )
+
+    model_config = SettingsConfigDict(
+        env_prefix="ATOMUM_",
+        case_sensitive=True,
+        extra="ignore"
     )
 
     @field_validator("GROQ_API_KEY", mode="before")
