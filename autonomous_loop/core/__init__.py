@@ -6,6 +6,7 @@ from .guardrails import SecurityPolicy, ASTValidator
 from .patch import PatchProposal, PatchBuilder
 from .scheduler import Goal, GoalScheduler
 from .test_runner import SandboxTestRunner
+from .vcs import GitInterface
 
 __all__ = [
     "AcceptanceCriteria",
@@ -18,4 +19,5 @@ __all__ = [
     "PatchBuilder",
     "Goal",
     "GoalScheduler",
-    "SandboxTestRunner"    
+    "SandboxTestRunner",
+    "GitInterface"
