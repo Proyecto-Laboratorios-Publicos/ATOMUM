@@ -142,7 +142,7 @@ def run_async(coro):
 
 def sync_runtime_secrets() -> None:
     """Sincroniza secretos de Streamlit Cloud hacia variables de entorno del proceso."""
-    for secret_key in ("GROQ_API_KEY", "ATOMUM_LLM_MODEL", "GITHUB_TOKEN"):
+    for secret_key in ("GROQ_API_KEY", "ATOMUM_LLM_MODEL", "GH_TOKEN"):
         val = os.getenv(secret_key, "")
         if not val:
             try:
