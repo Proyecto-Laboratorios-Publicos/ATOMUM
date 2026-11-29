@@ -6,7 +6,7 @@ instrucciones peligrosas, llamadas prohibidas (eval, exec, os.system, etc.).
 """
 
 import ast
-from utils.logger import logger
+from core.logger import logger
 
 class SecurityPolicy:
     """Conjunto de reglas estrictas que el AST del parche debe cumplir."""
