@@ -270,7 +270,7 @@ with tab_self_improve:
         <div class="card">
             <h3 style="color:var(--accent);margin-top:0;">🧬 Ciclo Autónomo de Propuestas de Código</h3>
             <p>ATOMUM analiza un módulo del repositorio, valida sintaxis AST, ejecuta <code>pytest tests/unit</code> y abre un Pull Request en rama aislada.</p>
-            <p>Estado <code>GITHUB_TOKEN</code>: <strong>{"🟢 Configurado" if gh_configured else "🟡 No detectado (solo validación local disponible)"}</strong></p>
+            <p>Estado <code>GH_TOKEN</code>: <strong>{"🟢 Configurado" if gh_configured else "🟡 No detectado (solo validación local disponible)"}</strong></p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -295,7 +295,7 @@ with tab_self_improve:
             value="Mejorar tipado estático, manejo explícito de excepciones y docstrings manteniendo 100% de compatibilidad.",
         )
         open_pr = st.checkbox(
-            "Publicar rama y abrir Pull Request real en GitHub (requiere GITHUB_TOKEN)",
+            "Publicar rama y abrir Pull Request real en GitHub (requiere GH_TOKEN)",
             value=gh_configured,
         )
         trigger_evolution = st.form_submit_button("Iniciar Ciclo de Auto-Mejora 🧬")
@@ -330,12 +330,12 @@ with tab_self_improve:
     st.markdown("---")
     if pr_guard_ui_available and render_protected_pr_section is not None:
         pr_client = None
-        if GitHubPRClient is not None and os.getenv("GITHUB_TOKEN"):
+        if GitHubPRClient is not None and os.getenv("GH_TOKEN"):
             pr_client = GitHubPRClient()
         else:
-            if not os.getenv("GITHUB_TOKEN"):
+            if not os.getenv("GH_TOKEN"):
                 st.warning(
-                    "⚠️ No se detectó `GITHUB_TOKEN`: PR Guard operará en modo simulación (`_DryRunPullRequestClient`)."
+                    "⚠️ No se detectó `GH_TOKEN`: PR Guard operará en modo simulación (`_DryRunPullRequestClient`)."
                 )
             pr_client = _DryRunPullRequestClient()
 
