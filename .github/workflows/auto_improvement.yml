@@ -22,7 +22,7 @@ jobs:
       issues: write
 
     env:
-      GH_TOKEN: ${{ secrets.GH_TOKEN || secrets.GITHUB_TOKEN }}
+      GH_TOKEN: ${{ secrets.GH_TOKEN || secrets.GH_TOKEN }}
       REPO_URL: ${{ github.repositoryUrl }}
       BASE_BRANCH: main
       WORKDIR: /tmp/atomum_repo
