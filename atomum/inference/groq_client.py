@@ -4,7 +4,7 @@ from typing import Any, Dict
 from groq import Groq
 
 from atomum.interfaces.inference import InferenceEngine
-from atomum.core.config import Settings
+from atomum.core.config import settings
 
 
 class GroqInferenceClient(InferenceEngine):
@@ -21,7 +21,7 @@ class GroqInferenceClient(InferenceEngine):
         """
         try:
             # Blindaje absoluto: si entra un modelo viejo o vacío, forzamos el de settings
-            active_model = Settings.MODEL_NAME
+            active_model = settings.MODEL_NAME
             if not model_id or "llama3-70b" in model_id or "mixtral" in model_id:
                 model_id = active_model
 
