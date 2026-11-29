@@ -156,7 +156,7 @@ def _llm_coding_plan(
         from groq import Groq  # type: ignore
 
         client = Groq(api_key=api_key)
-        model = settings.default_model
+        model = settings.MODEL_NAME
         system_prompt = (
             "Eres el agente Coder de ATOMUM. Recibes directiva, target, tareas y contexto "
             "previo (Threat Intel, Vulnerability Analyst, Security Reviewer, Task Decomposer). "
