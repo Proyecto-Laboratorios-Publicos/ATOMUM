@@ -15,7 +15,7 @@ async def health_check() -> Dict[str, str]:
 
 @router.post("/run")
 async def run_inference(payload: Dict[str, Any]) -> Dict[str, Any]:
-    model_id = payload.get("model_id", settings.default_model)
+    model_id = payload.get("model_id", settings.MODEL_NAME)
     input_data = payload.get("input", {})
     return await inference_svc.run(model_id, input_data)
 
