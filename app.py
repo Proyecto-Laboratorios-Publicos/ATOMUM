@@ -264,7 +264,7 @@ with tab_ops:
 # PESTAÑA 2: Laboratorio de Auto-Mejora (GitHub PR Loop)
 # -----------------------------------------------------------------
 with tab_self_improve:
-    gh_configured = bool(os.getenv("GITHUB_TOKEN", ""))
+    gh_configured = bool(os.getenv("GH_TOKEN", ""))
     st.markdown(
         f"""
         <div class="card">
