@@ -36,15 +36,17 @@ render_protected_pr_section = None
 GitHubPRClient = None
 try:
     from autonomous_loop.pr_ui_helper import render_protected_pr_section
-
     pr_guard_ui_available = True
-except Exception:
+except Exception as e:
     pr_guard_ui_available = False
-
+    st.error(f"Error importando pr_ui_helper: {e}")
+    st.exception(e)
 try:
     from autonomous_loop.github_pr_client import GitHubPRClient
-except Exception:
+except Exception as e:
     GitHubPRClient = None
+    st.error(f"Error importando github_pr_client: {e}")
+    st.exception(e)
 
 
 class _DryRunPullRequestClient:
