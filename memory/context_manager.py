@@ -3,20 +3,17 @@ import json
 import logging
 import os
 from typing import Any, Dict, List, Optional
-import redis
+requests
 import psycopg2
 
 logger = logging.getLogger(__name__)
 
 class ContextManager:
-    def __init__(self) -> None:
-        # Configuración de Redis
-        self.redis_client = redis.Redis(
-            host=os.getenv("REDIS_HOST", "localhost"),
-            port=int(os.getenv("REDIS_PORT", "6379")),
-            db=0,
-            decode_responses=True,
-        )
+    def __init__ (self) -> None:
+        # Configuración para Upstash Redis vía REST
+        self.redis_url = os.getenv("UPSTASH_REDIS_REST_URL")
+        self.redis_token = os.getenv("UPSTASH_REDIS_REST_TOKEN")
+        
         # Configuración de PostgreSQL
         self.db_url = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/atomum_db")
         self._init_db()
@@ -45,20 +42,41 @@ class ContextManager:
             cur.close()
             conn.close()
 
+    def _redis_call(self, command: str, *args: Any) -> Optional[Any]:
+        """Realiza una llamada a la API REST de Upstash Redis."""
+        if not self.redis_url or not self.redis_token:
+            logger.warning("Credenciales de Redis no configuradas.")
+            return None
+        
+        url = self.redis_url.rstrip('/')
+        headers = {"Authorization": f"Bearer {self.redis_token}"}
+        payload = [command] + list(args)
+        
+        try:
+            response = requests.post(url, headers=headers, json=payload, timeout=10)
+            response.raise_for_status()
+            return response.json().get("result")
+        except Exception as e:
+            logger.error(f"Error en llamada a Redis REST API: {e}")
+            return None
+
     def log_event(self, event_type: str, details: str) -> bool:
         """Registra un evento del sistema en Redis y PostgreSQL."""
+        conn = None
+        cur = None
         try:
             timestamp = datetime.now(timezone.utc)
             
-            # 1. Guardar en Redis como caché
+            # 1. Guardar en Redis como caché usando REST API
             redis_key = "system_events:recent"
             event_entry = {
                 "timestamp": timestamp.isoformat(),
                 "type": event_type,
                 "details": details
             }
-            self.redis_client.lpush(redis_key, json.dumps(event_entry))
-            self.redis_client.ltrim(redis_key, 0, 99) # Mantener los últimos 100 eventos
+            
+            self._redis_call("LPUSH", redis_key, json.dumps(event_entry))
+            self._redis_call("LTRIM", redis_key, 0, 99) # Mantener los últimos 100 eventos
             
             # 2. Guardar en PostgreSQL
             conn = self._get_db_connection()
@@ -68,14 +86,17 @@ class ContextManager:
                 VALUES (%s, %s, %s);
             """, (timestamp, event_type, details))
             conn.commit()
-            cur.close()
-            conn.close()
-            
-            logger.info("[Event Log] Evento guardado exitosamente: [%s]", event_type)
             return True
         except Exception as e:
-            logger.error("[Context Error] No se pudo registrar el evento en memoria: %s", e)
+            if conn:
+                conn.rollback()
+            logger.error(f"Error al registrar el evento: {e}")
             return False
+        finally:
+            if cur:
+                cur.close()
+            if conn:
+                conn.close()
 
     def get_recent_events(self, limit: int = 20) -> List[Dict[str, Any]]:
         """Devuelve los últimos N eventos almacenados en PostgreSQL."""
@@ -83,12 +104,13 @@ class ContextManager:
             conn = self._get_db_connection()
             cur = conn.cursor()
             cur.execute("""
-                SELECT timestamp, event_type, details
-                FROM system_events
-                ORDER BY id DESC LIMIT %s;
+                SELECT timestamp, event_type, details 
+                FROM system_events 
+                ORDER BY id DESC 
+                LIMIT %s;
             """, (limit,))
-            rows = cur.fetchall()
             
+            rows = cur.fetchall()
             events = []
             for row in rows:
                 events.append({
@@ -100,10 +122,5 @@ class ContextManager:
             conn.close()
             return events[::-1] # Invertir el orden para que sea cronológico
         except Exception as e:
-            logger.error("[Context Error] No se pudo leer el historial de memoria: %s", e)
+            logger.error(f"Context Error: No se pudo leer el historial de memoria: {e}")
             return []
-
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
-    cm = ContextManager()
-    cm.log_event("SYSTEM_TEST", "Verificando persistencia y robustez del administrador de contexto.")
