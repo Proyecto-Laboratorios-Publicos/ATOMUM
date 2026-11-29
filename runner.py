@@ -478,7 +478,7 @@ class AutonomousRunner:
             return {
                 "status": "committed_local",
                 "branch": branch_name,
-                "message": "Commit creado en rama local, pero falló el push (verifica GITHUB_TOKEN).",
+                "message": "Commit creado en rama local, pero falló el push (verifica GH_TOKEN).",
             }
 
         pr_body = (
