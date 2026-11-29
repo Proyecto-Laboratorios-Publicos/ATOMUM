@@ -1,5 +1,7 @@
 
 from .html_report import HtmlReport
-from .json_report import JSONReportGenerator
+from .json_report import JSONReport
 
-__all__ = ["HTMLReportGenerator", "JSONReportGenerator"]
+__all__ = [
+  "HTMLReport",
+  "JSONReport"]
