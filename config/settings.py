@@ -1,8 +1,8 @@
-"""
+"""settings.py
+----------------
 Configuración centralizada y segura de ATOMUM utilizando Pydantic.
 Permite un inicio degradado seguro si faltan credenciales externas.
 """
-
 from typing import Optional
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -30,30 +30,19 @@ class Settings(BaseSettings):
         description="Límite máximo de tokens por respuesta",
     )
 
+    # Configuración de base de datos en la nube (Redis)
+    UPSTASH_REDIS_REST_URL: Optional[str] = Field(
+        default=None,
+        description="Endpoint de la base de datos Redis desde secretos de GitHub",
+    )
+    UPSTASH_REDIS_REST_TOKEN: Optional[SecretStr] = Field(
+        default=None,
+        description="Token de autenticación para Redis desde secretos de GitHub",
+    )
+
     @field_validator("GROQ_API_KEY", mode="before")
     @classmethod
     def normalize_empty_api_key(cls, v: object) -> object:
         if isinstance(v, str) and not v.strip():
             return None
         return v
-
-    @field_validator("MODEL_NAME")
-    @classmethod
-    def validate_model_name(cls, v: str) -> str:
-        cleaned = v.strip()
-        if not cleaned:
-            raise ValueError("El nombre del modelo no puede estar vacío")
-        return cleaned
-
-    def get_groq_api_key(self) -> Optional[str]:
-        return self.GROQ_API_KEY.get_secret_value() if self.GROQ_API_KEY else None
-
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        extra="ignore",
-    )
-
-
-# Instancia global única de configuración
-settings = Settings()
