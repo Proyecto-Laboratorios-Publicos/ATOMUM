@@ -3,6 +3,7 @@ from .decision import AcceptanceCriteria, AcceptancePolicy
 from .feedback import FeedbackCollector
 from .engine import CognitiveEngine
 from .guardrails import SecurityPolicy, ASTValidator
+from .patch import PatchProposal, PatchBuilder
 
 __all__ = [
     "AcceptanceCriteria",
@@ -10,4 +11,6 @@ __all__ = [
     "FeedbackCollector",
     "CognitiveEngine",
     "SecurityPolicy",
-    "ASTValidator"
+    "ASTValidator",
+    "PatchProposal",
+    "PatchBuilder"
