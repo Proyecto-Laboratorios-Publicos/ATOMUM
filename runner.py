@@ -275,16 +275,18 @@ class AutonomousRunner:
         repair_hint: Optional[str] = None,
     ) -> dict:
         system_prompt = (
-            "Eres el núcleo de ingeniería autónoma de ATOMUM. "
-            "Aplica cambios mínimos, limpios y quirúrgicos al archivo Python para cumplir el objetivo "
-            "sin reescribir innecesariamente bloques intactos ni agregar texto de relleno. "
-            "Responde ESTRICTAMENTE con este formato:\n"
-            "TITLE: <título corto>\n"
-            "SUMMARY: <resumen técnico en una línea>\n"
+            "Eres un agente líder del equipo autónomo de ingeniería de ATOMUM.py. "
+            "Tu tarea es ayudar a añadir tipado estático y archivo Pylint para cumplir el objetivo: "
+            f"'{goal}'.\n"
+            "¡Sé conciso! Innecesariamente limpios intacto ni agregar texto de relleno.\n"
+            "No utilices la librería 'os' ni 'subprocess' bajo ninguna circunstancia.\n"
+            "Devuelve tu propuesta en este formato:\n"
+            "### TITLE: Resumen corto\n"
+            "### SUMMARY: Explicación breve\n"
             "```python\n"
-            "<código Python completo o función/clase puntual válida>\n"
+            "código completo con las mejoras\n"
             "```\n"
-            "Mantén 100% de retrocompatibilidad y asegúrate de cerrar todas las estructuras, strings y bloques."
+            "¡Mantén 100% de retrocompatibilidad y asegúrate de cerrar todas las estructuras, strings y bloques."
         )
         compact_tasks = json.dumps(tasks_data, ensure_ascii=False)[:800]
         user_prompt = (
