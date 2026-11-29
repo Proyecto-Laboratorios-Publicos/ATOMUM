@@ -3,13 +3,13 @@ import json
 import logging
 import os
 from typing import Any, Dict, List, Optional
-requests
+import httpx
 import psycopg2
 
 logger = logging.getLogger(__name__)
 
 class ContextManager:
-    def __init__ (self) -> None:
+    def __init__(self) -> None:
         # Configuración para Upstash Redis vía REST
         self.redis_url = os.getenv("UPSTASH_REDIS_REST_URL")
         self.redis_token = os.getenv("UPSTASH_REDIS_REST_TOKEN")
@@ -42,8 +42,8 @@ class ContextManager:
             cur.close()
             conn.close()
 
-    def _redis_call(self, command: str, *args: Any) -> Optional[Any]:
-        """Realiza una llamada a la API REST de Upstash Redis."""
+    async def _redis_call(self, command: str, *args: Any) -> Optional[Any]:
+        """Realiza una llamada asíncrona a la API REST de Upstash Redis."""
         if not self.redis_url or not self.redis_token:
             logger.warning("Credenciales de Redis no configuradas.")
             return None
@@ -53,14 +53,15 @@ class ContextManager:
         payload = [command] + list(args)
         
         try:
-            response = requests.post(url, headers=headers, json=payload, timeout=10)
-            response.raise_for_status()
-            return response.json().get("result")
+            async with httpx.AsyncClient() as client:
+                response = await client.post(url, headers=headers, json=payload, timeout=10)
+                response.raise_for_status()
+                return response.json().get("result")
         except Exception as e:
             logger.error(f"Error en llamada a Redis REST API: {e}")
             return None
 
-    def log_event(self, event_type: str, details: str) -> bool:
+    async def log_event(self, event_type: str, details: str) -> bool:
         """Registra un evento del sistema en Redis y PostgreSQL."""
         conn = None
         cur = None
@@ -75,8 +76,8 @@ class ContextManager:
                 "details": details
             }
             
-            self._redis_call("LPUSH", redis_key, json.dumps(event_entry))
-            self._redis_call("LTRIM", redis_key, 0, 99) # Mantener los últimos 100 eventos
+            await self._redis_call("LPUSH", redis_key, json.dumps(event_entry))
+            await self._redis_call("LTRIM", redis_key, 0, 99) # Mantener los últimos 100 eventos
             
             # 2. Guardar en PostgreSQL
             conn = self._get_db_connection()
