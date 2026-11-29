@@ -1,10 +1,10 @@
 from pathlib import Path
 import asyncio
-from core.http_client import AsyncHttpClient  # Reutiliza nuestro cliente HTTP existente
+# Reutiliza nuestro cliente HTTP existente
 
 class SourceLoader:
     """ Lee código fuente de forma segura:
-    - Si el path empieza con 'http://' o 'https://', utiliza el cliente HTTP.
+    - Si el path empieza con 'https://', utiliza el cliente HTTPS.
     - Si es un Path local, verifica rigurosamente que esté dentro de repo_root y sea un archivo .py.
     """
     def __init__(self, repo_root: Path = Path.cwd()) -> None:
@@ -13,7 +13,7 @@ class SourceLoader:
 
     async def read(self, target: Path | str) -> str:
         """Lee el código fuente de forma asíncrona."""
-        if isinstance(target, str) and target.startswith(('http://', 'https://')):
+        if isinstance(target, str) and target.startswith(('https://')):
             raise NotImplementedError("La carga remota requiere ejecución asíncrona dedicada.")
         
         path = Path(target).resolve()
