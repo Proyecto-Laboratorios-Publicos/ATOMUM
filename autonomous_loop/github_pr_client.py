@@ -1,5 +1,5 @@
 import os
-import requests
+import httpx
 from typing import Dict, Any
 
 class GitHubPRClient:
@@ -35,7 +35,7 @@ class GitHubPRClient:
             "body": body
         }
 
-        response = requests.post(url, headers=headers, json=payload)
+        response = httpx.post(url, headers=headers, json=payload)
         
         if response.status_code != 201:
             raise Exception(f"Error al crear el PR en GitHub: {response.status_code} - {response.text}")
