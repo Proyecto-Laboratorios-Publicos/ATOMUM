@@ -1,6 +1,6 @@
 from pathlib import Path
 from .analyzer import SelfInspectionAnalyzer
-from .report.json_report import JsonReport
+from .report.json_report import JSONReport
 from .report.html_report import HtmlReport
 
 
@@ -28,7 +28,7 @@ class SelfInspectionService:
         result = await self.analyzer.inspect(paths)
 
         output_dir.mkdir(parents=True, exist_ok=True)
-        JsonReport(result).write(output_dir / "report.json")
+        JSONReport(result).write(output_dir / "report.json")
         HtmlReport(result).write(output_dir / "report.html")
 
         return result
