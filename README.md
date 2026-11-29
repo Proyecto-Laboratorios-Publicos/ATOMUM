@@ -88,7 +88,7 @@ El sistema implementa un modelo de memoria híbrido y desacoplado para garantiza
 
 Para ejecutar el sistema localmente o en un entorno cloud (como Streamlit Cloud), asegúrate de configurar las siguientes variables de entorno:
 
-- **GITHUB_TOKEN:** Token de acceso personal con permisos para crear Pull Requests.
+- **GH_TOKEN:** Token de acceso personal con permisos para crear Pull Requests.
 
 - **GROQ_API_KEY:** Clave de API de Groq para el motor de inferencia.
 
