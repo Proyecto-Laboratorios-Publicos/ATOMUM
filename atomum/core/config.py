@@ -4,7 +4,7 @@ from dataclasses import dataclass
 @dataclass
 class AtomumConfig:
     groq_api_key: str = os.getenv("GROQ_API_KEY", "")
-    MODEL_NAME: str = os.getenv("ATOMUM_DEFAULT_MODEL", "openai/gpt-oss-120b")
+    MODEL_NAME: str = os.getenv("ATOMUM_MODEL_NAME", "openai/gpt-oss-120b")
     environment: str = os.getenv("ATOMUM_ENV", "production")
 
     # Configuraciones de Bases de Datos
