@@ -1,1 +1,3 @@
 
+from .analyzer import SelfInspectionAnalyzer
+
