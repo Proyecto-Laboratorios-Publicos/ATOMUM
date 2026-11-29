@@ -5,7 +5,7 @@ import json
 import os
 import re
 from typing import Any, Literal
-
+from atomum.core.config import settings
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
@@ -149,7 +149,7 @@ def _llm_threat_intel(
         from groq import Groq  # type: ignore
 
         client = Groq(api_key=api_key)
-        model = os.getenv("GROQ_THREAT_INTEL_MODEL", "openai/gpt-oss-120b")
+        model = os.getenv("GROQ_THREAT_INTEL_MODEL", settings.default_model)
         system_prompt = (
             "Eres el agente de Threat Intel de ATOMUM. Analiza directiva, target y tareas planificadas. "
             "Devuelve ÚNICAMENTE un JSON válido con las claves: "
