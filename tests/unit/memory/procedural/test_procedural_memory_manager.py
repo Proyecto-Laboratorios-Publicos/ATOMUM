@@ -9,7 +9,7 @@ import pytest
 
 @pytest.mark.asyncio
 @patch('memory.procedural.store.psycopg2.connect')
-@patch('memory.procedural.store.redis.Redis')
+@patch('redis.Redis')
 async def test_procedural_memory_manager_integration(mock_redis_class, mock_db_connect):
     # Configurar mock de Redis para simular cache miss
     mock_redis = mock_redis_class.return_value
