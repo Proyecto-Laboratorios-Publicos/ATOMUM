@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-class JsonReport:
+class JSONReport:
     """Genera un reporte estructurado en formato JSON con los problemas e issues detectados."""
     def __init__(self, result) -> None:
         self.result = result
