@@ -7,7 +7,7 @@ commits y apertura de pull requests de forma automatizada.
 
 import subprocess
 import pathlib
-from utils.logger import logger
+from core.logger import logger
 
 class GitInterface:
     def __init__(self, repo_path: str = "."):
