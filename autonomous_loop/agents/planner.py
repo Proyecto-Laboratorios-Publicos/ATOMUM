@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 from typing import Any, Literal
-
+from atomum.core.config import settings
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
@@ -116,7 +116,7 @@ def _llm_plan(directive: str, target: str | None) -> list[PlannerTask] | None:
         from groq import Groq  # type: ignore
 
         client = Groq(api_key=api_key)
-        model = os.getenv("GROQ_PLANNER_MODEL", "openai/gpt-oss-120b")
+        model = settings.default_model
         system_prompt = (
             "Eres el Planner de ATOMUM. Devuelve ÚNICAMENTE un JSON válido con una lista "
             "'tasks'. Cada elemento debe tener: 'id' (string), 'title' (string), "
