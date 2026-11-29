@@ -340,10 +340,10 @@ with tab_self_improve:
                 pr_client = _DryRunPullRequestClient()
 
             render_protected_pr_section(pr_client=pr_client)
-        else:
-            st.info(
-                "💡 Subí `autonomous_loop/pr_guard.py` y `autonomous_loop/pr_ui_helper.py` para activar el control visual de aprobación humana (HITL) sobre PRs."
-            )
+            else:
+                st.info(
+                    "💡 Subí `autonomous_loop/pr_guard.py` y `autonomous_loop/pr_ui_helper.py` para activar el control visual de aprobación humana (HITL) sobre PRs."
+                )
 
 # -----------------------------------------------------------------
 # PESTAÑA 3: Escáner de Puertos TCP (Security Suite)
