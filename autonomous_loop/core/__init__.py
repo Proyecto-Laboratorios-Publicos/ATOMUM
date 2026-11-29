@@ -4,6 +4,7 @@ from .feedback import FeedbackCollector
 from .engine import CognitiveEngine
 from .guardrails import SecurityPolicy, ASTValidator
 from .patch import PatchProposal, PatchBuilder
+from .scheduler import Goal, GoalScheduler
 
 __all__ = [
     "AcceptanceCriteria",
@@ -13,4 +14,6 @@ __all__ = [
     "SecurityPolicy",
     "ASTValidator",
     "PatchProposal",
-    "PatchBuilder"
+    "PatchBuilder",
+    "Goal",
+    "GoalScheduler"
