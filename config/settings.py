@@ -46,3 +46,5 @@ class Settings(BaseSettings):
         if isinstance(v, str) and not v.strip():
             return None
         return v
+
+settings = Settings()
