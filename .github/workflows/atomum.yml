@@ -36,7 +36,7 @@ jobs:
 
       - name: Ejecutar GitOps Engine
         env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN || secrets.GH_TOKEN }}
           REPO_URL: ${{ secrets.REPO_URL || github.repositoryUrl }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
           PYTHONPATH: "."
