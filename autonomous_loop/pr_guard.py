@@ -1,8 +1,6 @@
 from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Protocol
-
 from core.governance import (
     ActionImpact,
     GovernanceController,
@@ -13,7 +11,6 @@ from core.guardrails import validate_user_code
 
 class PullRequestClient(Protocol):
     """Adaptador para crear un Pull Request en VCS (GitHub API, Git CLI, etc.)."""
-
     def create_pull_request(
         self,
         repo: str,
@@ -104,7 +101,9 @@ class ProtectedPullRequestWorkflow:
                 or self.governance.emergency_stop.halt_reason
                 or "Parada activa"
             )
-            blocked_reason = f"Creación de PR bloqueada por EmergencyStop: {reason}"
+            blocked_reason = (
+                f"Creación de PR bloqueada por EmergencyStop: {reason}"
+            )
             blocked = GovernanceDecision(
                 allowed=False,
                 reason=blocked_reason,
@@ -116,7 +115,11 @@ class ProtectedPullRequestWorkflow:
                 target=target_host,
                 action=ActionImpact.PR_CREATION.value,
                 outcome="halted",
-                details={"code": "EMERGENCY_STOP_ACTIVE", "repo": repo, "reason": blocked_reason},
+                details={
+                    "code": "EMERGENCY_STOP_ACTIVE",
+                    "repo": repo,
+                    "reason": blocked_reason,
+                },
             )
             return PRGuardResult(
                 created=False,
@@ -139,7 +142,6 @@ class ProtectedPullRequestWorkflow:
             )
 
         rationale = f"Crear PR '{title}' ({head_branch} -> {base_branch}) en {repo}"
-
         decision = self.governance.authorize_action(
             actor=actor,
             action_type=ActionImpact.PR_CREATION,
@@ -217,7 +219,11 @@ class ProtectedPullRequestWorkflow:
                 target=target_host,
                 action=ActionImpact.PR_CREATION.value,
                 outcome="recorded",
-                details={"code": "PR_CREATION_ERROR", "repo": repo, "reason": err_reason},
+                details={
+                    "code": "PR_CREATION_ERROR",
+                    "repo": repo,
+                    "reason": err_reason,
+                },
             )
             return PRGuardResult(
                 created=False,
