@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 from typing import Any, Literal
-
+from atomum.core.confirg import settings
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
@@ -170,7 +170,7 @@ def _llm_decompose(
         from groq import Groq  # type: ignore
 
         client = Groq(api_key=api_key)
-        model = os.getenv("GROQ_DECOMPOSER_MODEL", "openai/gpt-oss-120b")
+        model = os.getenv("GROQ_DECOMPOSER_MODEL", settings.default_model)
         system_prompt = (
             "Eres el Task Decomposer de ATOMUM. Recibes una lista de tareas y un target opcional. "
             "Devuelve ÚNICAMENTE un JSON válido con la clave 'actions' (lista de objetos). "
