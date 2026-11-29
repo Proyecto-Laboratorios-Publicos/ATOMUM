@@ -4,7 +4,7 @@ from typing import Any, Dict
 from groq import Groq
 
 from atomum.interfaces.inference import InferenceEngine
-from config.settings import settings
+from atomum.core.config import settings
 
 
 class GroqInferenceClient(InferenceEngine):
