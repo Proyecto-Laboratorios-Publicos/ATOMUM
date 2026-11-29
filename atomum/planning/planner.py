@@ -77,7 +77,7 @@ class CognitivePlanner(Planner):
 
         try:
             response: Dict[str, Any] = await self.inference_engine.run(
-                settings.default_model, payload
+                settings.MODEL_NAME, payload
             )
         except Exception as exc:  # pylint: disable=broad-except
             raise PlanGenerationError(
