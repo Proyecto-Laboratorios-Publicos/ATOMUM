@@ -5,13 +5,14 @@ import os
 from typing import Any, Literal
 from atomum.core.config import settings
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, Field
-
+from pydantic import BaseModel, Field, field_validator
+from security.mitre import MitreTechnique
 from autonomous_loop.agents.planner import (
     AtomumGraphState,
     PlannerTask,
     route_after_planner,
 )
+
 
 ReviewDecision = Literal["approve", "needs_hardening", "block_or_escalate"]
 
@@ -19,13 +20,38 @@ ReviewDecision = Literal["approve", "needs_hardening", "block_or_escalate"]
 class SecurityControlCheck(BaseModel):
     """Verificación puntual de control o riesgo de seguridad."""
 
-    check_id: str = Field(..., description="Identificador del control, ej. SEC-1")
-    area: str = Field(..., description="Área auditada: alcance, secretos, red, ejecución o trazabilidad")
+    check_id: str = Field(
+        ..., description="Identificador del control, ej. SEC-1"
+    )
+    area: str = Field(
+        ...,
+        description="Área auditada: alcance, secretos, red, ejecución o trazabilidad",
+    )
     status: Literal["pass", "warning", "fail"] = Field(
         default="warning", description="Resultado de la auditoría"
     )
     finding: str = Field(..., description="Observación técnica concreta")
-    required_action: str = Field(..., description="Acción recomendada o requisito para avanzar")
+    required_action: str = Field(
+        ..., description="Acción recomendada o requisito para avanzar"
+    )
+    mitre_technique_id: str | None = Field(
+        default=None,
+        description="ID de la técnica de MITRE ATT&CK asociada, ej. T1562",
+    )
+
+    @field_validator("mitre_technique_id")
+    @classmethod
+    def validate_mitre_technique_id(cls, v: str | None) -> str | None:
+        """Valida que el ID de la técnica pertenezca al Enum MitreTechnique."""
+        if v is None:
+            return v
+        valid_ids = [tech.id for tech in MitreTechnique]
+        if v not in valid_ids:
+            raise ValueError(
+                f"El ID '{v}' no es una técnica válida de MITRE ATT&CK. "
+                f"Técnicas permitidas: {valid_ids}"
+            )
+        return v
 
 
 class SecurityReviewReport(BaseModel):
