@@ -10,9 +10,6 @@ import sys
 from typing import Any, Dict
 import streamlit as st
 
-# Asegurar rutas absolutas exactas para importar los módulos de Atomum
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
 from atomum.context.service import ContextService
 from atomum.inference.service import InferenceService
 from atomum.inference.stub_inference import StubInferenceClient
