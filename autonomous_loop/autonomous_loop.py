@@ -6,11 +6,11 @@ from atomum.core.config import settings
 from autonomous_loop.core.scheduler import GoalScheduler, Goal
 from autonomous_loop.core.engine import CognitiveEngine
 from atomum.core.patch import PatchBuilder
-from atomum.core.guardrails import ASTValidator
-from atomum.core.test_runner import SandboxTestRunner
-from atomum.core.feedback import FeedbackCollector
-from atomum.core.decision import AcceptancePolicy
-from atomum.core.vcs import GitInterface
+from autonomous_loop.core.guardrails import ASTValidator
+from autonomous_loop.core.test_runner import SandboxTestRunner
+from autonomous_loop.core.feedback import FeedbackCollector
+from autonomous_loop.core.decision import AcceptancePolicy
+from autonomous_loop.core.vcs import GitInterface
 from autonomous_loop.github_pr_client import GitHubPRClient
 from autonomous_loop.pr_guard import ProtectedPullRequestWorkflow
 from core.governance import GovernanceController, ScopePolicy
