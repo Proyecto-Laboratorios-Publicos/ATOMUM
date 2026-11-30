@@ -4,6 +4,7 @@ vcs.py
 GitInterface: Gestiona la creación de ramas, aplicación de parches,
 commits y apertura de pull requests de forma automatizada.
 """
+
 import subprocess
 import pathlib
 from core.logger import logger
@@ -14,13 +15,20 @@ class GitInterface:
 
     def get_current_branch(self) -> str:
         """Obtiene el nombre de la rama actual."""
-        result = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=self.repo_path, capture_output=True, text=True, check=True)
+        result = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], 
+            cwd=self.repo_path, 
+            capture_output=True, 
+            text=True, 
+            check=True
+        )
         return result.stdout.strip()
 
-    def create_branch(self, branch_name: str) -> str:
+    def create_branch(self, branch_name: str, create_new: bool = True) -> str:
         """Crea y se posiciona en una nueva rama de Git."""
         try:
             subprocess.run(["git", "checkout", "main"], cwd=self.repo_path, capture_output=True, check=True)
+            subprocess.run(["git", "pull", "origin", "main"], cwd=self.repo_path, check=True)
             subprocess.run(["git", "checkout", "-b", branch_name], cwd=self.repo_path, check=True)
             logger.info(f"Rama creada y seleccionada: {branch_name}")
             return branch_name
