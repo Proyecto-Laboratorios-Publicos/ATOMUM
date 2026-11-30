@@ -3,35 +3,52 @@ from __future__ import annotations
 import json
 import os
 from typing import Any, Literal
-from atomum.core.config import settings 
+from atomum.core.config import settings
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, Field
-
+from pydantic import BaseModel, Field, field_validator
+from security.mitre import MitreTechnique
 from autonomous_loop.agents.planner import (
     AtomumGraphState,
     PlannerTask,
     route_after_planner,
 )
 
-PatchStrategy = Literal["patch_proposal", "hardening", "refactor", "test_only"]
 
+class PlannerTask(BaseModel):
+    """Representa una subtarea concreta derivada de la directiva principal."""
 
-class CodeChangeItem(BaseModel):
-    """Propuesta acotada de cambio sobre un archivo o módulo."""
+    id: str = Field(..., description="Identificador único de la tarea, ej. T1")
+    title: str = Field(..., description="Título breve de la tarea")
+    assigned_agent: Literal[
+        "threat_intel",
+        "vuln_analyst",
+        "security_reviewer",
+        "coder",
+        "critic",
+        "report_agent",
+    ] = Field(..., description="Agente especialista al que se delega la tarea")
+    rationale: str = Field(..., description="Motivo por el cual se requiere este paso")
+    status: Literal["pending", "in_progress", "completed", "skipped"] = Field(
+        default="pending"
+    )
+    mitre_technique_id: str | None = Field(
+        default=None,
+        description="ID de la técnica de MITRE ATT&CK asociada, ej. T1596",
+    )
 
-    change_id: str = Field(..., description="Identificador del cambio, ej. CODE-1")
-    file_path: str = Field(..., description="Ruta relativa del archivo objetivo")
-    strategy: PatchStrategy = Field(
-        default="patch_proposal", description="Tipo de intervención propuesta"
-    )
-    summary: str = Field(..., description="Descripción clara del cambio propuesto")
-    diff_preview: str = Field(
-        default="",
-        description="Fragmento ilustrativo de cambio o pseudo-diff para revisión",
-    )
-    validation_step: str = Field(
-        ..., description="Cómo verificar que el cambio funciona sin romper el flujo"
-    )
+    @field_validator("mitre_technique_id")
+    @classmethod
+    def validate_mitre_technique_id(cls, v: str | None) -> str | None:
+        """Valida que el ID de la técnica pertenezca al Enum MitreTechnique."""
+        if v is None:
+            return v
+        valid_ids = [tech.id for tech in MitreTechnique]
+        if v not in valid_ids:
+            raise ValueError(
+                f"El ID '{v}' no es una técnica válida de MITRE ATT&CK. "
+                f"Técnicas permitidas: {valid_ids}"
+            )
+        return v
 
 
 class CodingAgentReport(BaseModel):
