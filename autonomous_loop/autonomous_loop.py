@@ -17,15 +17,6 @@ from core.governance import GovernanceController, ScopePolicy
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("autonomous_loop")
 
-def _handle_sigterm():
-    logger.info("SIGTERM recibido – cerrando bucle autónomo de forma limpia.")
-    sys.exit(0)
-
-try:
-    signal.signal(signal.SIGTERM, lambda *_: _handle_sigterm())
-except ValueError:
-    logger.warning("No se pudo configurar el manejador SIGTERM; es posible que no estemos en el hilo principal.")
-
 async def autonomous_iteration():
     """Ejecuta una única iteración del ciclo de auto-mejora."""
     logger.info("🔄 Iniciando nueva iteración del bucle autónomo...")
