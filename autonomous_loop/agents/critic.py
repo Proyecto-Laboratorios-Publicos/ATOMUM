@@ -5,13 +5,14 @@ import os
 from typing import Any, Literal
 from atomum.core.config import settings
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, Field
-
+from pydantic import BaseModel, Field, field_validator
+from security.mitre import MitreTechnique
 from autonomous_loop.agents.planner import (
     AtomumGraphState,
     PlannerTask,
     route_after_planner,
 )
+
 
 CriticVerdict = Literal["accept", "revise", "escalate_or_reject"]
 
@@ -19,17 +20,46 @@ CriticVerdict = Literal["accept", "revise", "escalate_or_reject"]
 class CritiquePoint(BaseModel):
     """Observación crítica puntual sobre el resultado o propuesta actual."""
 
-    point_id: str = Field(..., description="Identificador del punto, ej. CRIT-1")
+    point_id: str = Field(
+        ..., description="Identificador del punto, ej. CRIT-1"
+    )
     dimension: Literal[
-        "alignment", "completeness", "safety_and_guardrails", "maintainability"
+        "alignment",
+        "completeness",
+        "safety_and_guardrails",
+        "maintainability",
     ] = Field(default="alignment", description="Dimensión evaluada")
     severity: Literal["minor", "major", "blocker"] = Field(
         default="minor", description="Impacto de la observación"
     )
-    observation: str = Field(..., description="Descripción objetiva de lo observado")
+    observation: str = Field(
+        ..., description="Descripción objetiva de lo observado"
+    )
     action_required: str = Field(
         ..., description="Ajuste concreto o criterio para cerrar el ciclo"
     )
+    mitre_technique_id: str | None = Field(
+        default=None,
+        description="ID de la técnica de MITRE ATT&CK asociada, ej. T1046",
+    )
+
+    @field_validator("mitre_technique_id")
+    @classmethod
+    def validate_mitre_technique_id(cls, v: str | None) -> str | None:
+        """Valida que el ID de la técnica pertenezca al Enum MitreTechnique."""
+        if v is None:
+            return v
+        valid_ids = [tech.id for tech in MitreTechnique]
+        if v not in valid_ids:
+            raise ValueError(
+                f"El ID '{v}' no es una técnica válida de MITRE ATT&CK. "
+                f"Técnicas permitidas: {valid_ids}"
+            )
+        return v
+
+
+class CriticReport(BaseModel):
+    """Dictamen estructurado del agente Critic."""
 
 
 class CriticReport(BaseModel):
