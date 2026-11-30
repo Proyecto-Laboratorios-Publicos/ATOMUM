@@ -5,8 +5,8 @@ import os
 from typing import Any, Literal
 from atomum.core.config import settings
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, Field
-
+from pydantic import BaseModel, Field, field_validator
+from security.mitre import MitreTechnique
 from autonomous_loop.agents.planner import (
     AtomumGraphState,
     PlannerTask,
@@ -20,9 +20,10 @@ class FinalReport(BaseModel):
     title: str = Field(..., description="Título ejecutivo del informe")
     directive: str = Field(..., description="Directiva original del ciclo")
     target: str | None = Field(default=None, description="Objetivo evaluado")
-    status: Literal["completed", "completed_with_warnings", "blocked_or_escalated"] = Field(
-        default="completed",
-        description="Estado final de cierre del flujo",
+    status: Literal[
+        "completed", "completed_with_warnings", "blocked_or_escalated"
+    ] = Field(
+        default="completed", description="Estado final de cierre del flujo"
     )
     executive_summary: str = Field(
         default="", description="Resumen claro y directo de lo realizado y hallado"
@@ -39,10 +40,46 @@ class FinalReport(BaseModel):
         default_factory=list,
         description="Estado resumido de las tareas del plan",
     )
+    mitre_technique_ids: list[str] | None = Field(
+        default=None,
+        description="IDs de las técnicas de MITRE ATT&CK identificadas en el ciclo",
+    )
     markdown_report: str = Field(
         default="",
         description="Informe listo para mostrar en UI, guardar en artefacto o adjuntar",
     )
+
+    @field_validator("mitre_technique_ids")
+    @classmethod
+    def validate_mitre_technique_ids(
+        cls, v: list[str] | None
+    ) -> list[str] | None:
+        """Valida que los IDs de las técnicas pertenezcan al Enum MitreTechnique."""
+        if v is None:
+            return v
+        valid_ids = [tech.id for tech in MitreTechnique]
+        invalid = [tid for tid in v if tid not in valid_ids]
+        if invalid:
+            raise ValueError(
+                f"Las siguientes técnicas de MITRE ATT&CK no son válidas: {invalid}. "
+                f"Técnicas permitidas: {valid_ids}"
+            )
+        return v
+
+
+def _collect_agent_reports(state: AtomumGraphState) -> dict[str, Any]:
+    """Recupera las últimas salidas relevantes de cada agente especialista desde `findings`."""
+    roles = ("threat_intel", "vuln_analyst", "security_reviewer", "coder", "critic")
+    collected: dict[str, Any] = {}
+    for role in roles:
+        for entry in reversed(state.findings):
+            if isinstance(entry, dict) and entry.get("agent") == role:
+                if "report" in entry and isinstance(entry["report"], dict):
+                    collected[role] = entry["report"]
+                else:
+                    collected[role] = entry
+                break
+    return collected
 
 
 def _collect_agent_reports(state: AtomumGraphState) -> dict[str, Any]:
