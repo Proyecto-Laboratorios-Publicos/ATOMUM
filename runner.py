@@ -56,13 +56,7 @@ class AutonomousRunner:
         else:
             self.inference = InferenceService(client=StubInferenceClient())
 
-        raw_model = os.getenv("ATOMUM_LLM_MODEL", "MODEL_NAME")
-        if "llama3-70b-8192" in raw_model:
-            logger.warning(
-                "⚠️ [Runner] Detectado modelo deprecado en entorno. Forzando a 'MODEL_NAME'."
-            )
-            raw_model = "MODEL_NAME"
-        self.model_id = raw_model
+        self.model_id = settting.MODEL_NAME
 
     @staticmethod
     def _parse_proposal_response(raw_text: str, target_file: str, default_goal: str) -> dict:
