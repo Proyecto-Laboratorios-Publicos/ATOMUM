@@ -56,12 +56,12 @@ class AutonomousRunner:
         else:
             self.inference = InferenceService(client=StubInferenceClient())
 
-        raw_model = os.getenv("ATOMUM_LLM_MODEL", "openai/gpt-oss-120b")
+        raw_model = os.getenv("ATOMUM_LLM_MODEL", "MODEL_NAME")
         if "llama3-70b-8192" in raw_model:
             logger.warning(
-                "⚠️ [Runner] Detectado modelo deprecado en entorno. Forzando a 'openai/gpt-oss-120b'."
+                "⚠️ [Runner] Detectado modelo deprecado en entorno. Forzando a 'MODEL_NAME'."
             )
-            raw_model = "openai/gpt-oss-120b"
+            raw_model = "MODEL_NAME"
         self.model_id = raw_model
 
     @staticmethod
