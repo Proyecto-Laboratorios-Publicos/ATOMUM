@@ -481,7 +481,7 @@ class AutonomousRunner:
         pr_res = self.git_ops.create_pull_request(
             title=f"[ATOMUM] {pr_title}",
             body=pr_body,
-            head_branch=branch_name,
+            head_branch=f"{self.repo_slug.split('/')[0]}:{branch_name}",
             repo_slug=self.repo_slug,
         )
         return {
