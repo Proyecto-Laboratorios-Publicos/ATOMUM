@@ -55,7 +55,7 @@ async def autonomous_iteration():
         
         git = GitInterface(repo_path=settings.repo_path)
         branch_name = f"fix/{goal.description.replace(' ', '-').lower()[:20]}-{uuid.uuid4().hex[:6]}"
-        git.create_branch(branch_name, create_new=True)
+        git.create_branch(branch_name)
         git.apply_patch(diff_path=patch_proposal.file_path, branch=branch_name)
         git.commit(author=settings.default_author, message=f"fix: {goal.description}", branch=branch_name)
         git.push()
