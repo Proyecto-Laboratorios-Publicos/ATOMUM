@@ -5,7 +5,7 @@ import logging
 from atomum.core.config import settings
 from autonomous_loop.core.scheduler import GoalScheduler, Goal
 from autonomous_loop.core.engine import CognitiveEngine
-from atomum.core.patch import PatchBuilder
+from autonomous_loop.core.patch import PatchBuilder
 from autonomous_loop.core.guardrails import ASTValidator
 from autonomous_loop.core.test_runner import SandboxTestRunner
 from autonomous_loop.core.feedback import FeedbackCollector
