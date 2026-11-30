@@ -113,7 +113,7 @@ def render_protected_pr_section(pr_client: PullRequestClient) -> None:
         c_app, c_rej = st.columns(2)
         with c_app:
             if st.button("2. Aprobar y crear PR", type="primary"):
-                res = execute_staged_pr_with_approval(governance=governance, pr_client=pr_client, approver=approver, approved=False)
+                res = execute_staged_pr_with_approval(governance=governance, pr_client=pr_client, approver=approver, approved=True)
                 if res and res.created:
                     pr_num = res.pr_info.get("number") if res.pr_info else "ok"
                     pr_url = res.pr_info.get("html_url") if res.pr_info else ""
