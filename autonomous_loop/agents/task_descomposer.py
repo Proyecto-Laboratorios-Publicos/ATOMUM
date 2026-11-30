@@ -5,13 +5,14 @@ import os
 from typing import Any, Literal
 from atomum.core.config import settings
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, Field
-
+from pydantic import BaseModel, Field, field_validator
+from security.mitre import MitreTechnique
 from autonomous_loop.agents.planner import (
     AtomumGraphState,
     PlannerTask,
     route_after_planner,
 )
+
 
 AgentRole = Literal[
     "threat_intel",
@@ -29,20 +30,27 @@ class AtomicAction(BaseModel):
     parent_task_id: str = Field(..., description="ID de la PlannerTask de origen")
     agent: AgentRole = Field(..., description="Agente encargado de ejecutar la acción")
     action_type: Literal[
-        "recon",
-        "scan",
-        "code_edit",
-        "review",
-        "verify",
-    ] = Field(default="verify", description="Categoría técnica de ejecución")
-    instruction: str = Field(..., description="Instrucción concreta y acotada")
-    tool_hint: str | None = Field(
+        "recon", "scan", "code_edit", "review", "verify", "mitigate"
+    ] = Field(..., description="Tipo de operación a realizar")
+    description: str = Field(..., description="Descripción detallada de la acción")
+    mitre_technique_id: str | None = Field(
         default=None,
-        description="Herramienta o módulo sugerido (ej. port_scanner, cve_feed, git_diff)",
+        description="ID de la técnica de MITRE ATT&CK asociada, ej. T1046",
     )
-    status: Literal["pending", "in_progress", "completed", "failed"] = Field(
-        default="pending"
-    )
+
+    @field_validator("mitre_technique_id")
+    @classmethod
+    def validate_mitre_technique_id(cls, v: str | None) -> str | None:
+        """Valida que el ID de la técnica pertenezca al Enum MitreTechnique."""
+        if v is None:
+            return v
+        valid_ids = [tech.id for tech in MitreTechnique]
+        if v not in valid_ids:
+            raise ValueError(
+                f"El ID '{v}' no es una técnica válida de MITRE ATT&CK. "
+                f"Técnicas permitidas: {valid_ids}"
+            )
+        return v
 
 
 def _infer_action_type(task: PlannerTask) -> Literal["recon", "scan", "code_edit", "review", "verify"]:
