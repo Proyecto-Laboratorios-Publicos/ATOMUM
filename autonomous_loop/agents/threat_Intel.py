@@ -7,8 +7,8 @@ import re
 from typing import Any, Literal
 from atomum.core.config import settings
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, Field
-
+from pydantic import BaseModel, Field, field_validator
+from security.mitre import MitreTactic
 from autonomous_loop.agents.planner import (
     AtomumGraphState,
     PlannerTask,
@@ -19,9 +19,9 @@ from autonomous_loop.agents.planner import (
 class ThreatIntelReport(BaseModel):
     """Resumen estructurado de inteligencia de amenazas para el objetivo."""
 
-    target_type: Literal["ipv4", "ipv6", "domain_or_url", "repository_or_code", "general"] = (
-        Field(default="general", description="Clasificación técnica del objetivo")
-    )
+    target_type: Literal[
+        "ipv4", "ipv6", "domain_or_url", "repository_or_code", "general"
+    ] = Field(default="general", description="Clasificación técnica del objetivo")
     exposure_surface: list[str] = Field(
         default_factory=list,
         description="Superficies o vectores relevantes a considerar",
@@ -30,14 +30,29 @@ class ThreatIntelReport(BaseModel):
         default="medium",
         description="Nivel preliminar de exposición/riesgo contextual",
     )
+    mitre_tactics: list[str] | None = Field(
+        default=None,
+        description="IDs de las tácticas de MITRE ATT&CK asociadas, ej. TA0001",
+    )
     recommendations: list[str] = Field(
         default_factory=list,
         description="Recomendaciones de enfoque para los siguientes agentes",
     )
-    summary: str = Field(
-        default="",
-        description="Síntesis breve y accionable del relevamiento",
-    )
+
+    @field_validator("mitre_tactics")
+    @classmethod
+    def validate_mitre_tactics(cls, v: list[str] | None) -> list[str] | None:
+        """Valida que los IDs de las tácticas pertenezcan al Enum MitreTactic."""
+        if v is None:
+            return v
+        valid_ids = [tactic.id for tactic in MitreTactic]
+        invalid = [tid for tid in v if tid not in valid_ids]
+        if invalid:
+            raise ValueError(
+                f"Los siguientes IDs de tácticas de MITRE ATT&CK no son válidos: {invalid}. "
+                f"Tácticas permitidas: {valid_ids}"
+            )
+        return v
 
 
 def _classify_target(target: str | None, directive: str) -> str:
