@@ -23,6 +23,10 @@ Plataforma modular de ingeniería de IA y ciberseguridad ofensiva/defensiva dise
 
 - **autonomous_loop/github_pr_client.py:** Cliente especializado para interactuar con la API de GitHub mediante tokens cifrados, automatizando la creación segura de Pull Requests tras validaciones robustas.
 
+- **security/mitre/:** Framework de mapeo de tácticas y técnicas MITRE ATT&CK. Orquesta el análisis de amenazas centralizado en el SOC autónomo con validadores Pydantic estrictos en todos los agentes.
+  
+- **security/mitigation/:** Motor de contención y remediación que responde dinámicamente a las amenazas identificadas, ejecutando acciones como aislamiento de hosts y revocación de credenciales.
+  
 - **atomum/inference/ & runner.py:** Orquestador multi-agente que conecta motores cognitivos y ejecuta tareas desacopladas, validando sintácticamente el código candidato mediante AST.
 
 - **security/port_scanner/:** Escáner asíncrono de puertos de alto rendimiento con resolución DNS, banner grabbing y auditorías detalladas.
@@ -38,6 +42,10 @@ Toda propuesta crítica o de alto impacto originada por los agentes autónomos a
 3. **Compuerta de Revisión Humana:** En caso de requerir aprobación, se pausa la ejecución local y se requiere el visto bueno del supervisor humano a través de la interfaz de Streamlit antes de avanzar a la creación del PR.
 
 4. **Despliegue Asíncrono y Auditoría:** Una vez aprobado, el `GitHubPRClient` publica el cambio y el sistema registra el outcome de manera imborrable en el log de eventos.
+
+## 🛡️ Mapeo de Seguridad con MITRE ATT&CK
+
+La plataforma integra de forma nativa el marco MITRE ATT&CK en cada uno de sus agentes especialistas. Esto permite que tanto la inteligencia de amenazas, el análisis de vulnerabilidades como las revisiones de código utilicen un lenguaje estándar y unificado para categorizar tácticas y técnicas, facilitando la auditoría forense y la respuesta automática ante incidentes.
 
 ## 🧠 Orquestación Multi-Agente y Flujo Modular
 
@@ -140,4 +148,4 @@ Resiliencia: Reintentos automáticos y manejo elegante de excepciones de red par
 
 ---
 
-**Versión actual:** `ATOMUM v3.0` · **Estado:** Producción / Auditoría Activa · **Licencia:** Apache-2.0
+**Versión actual:** `ATOMUM v4.0` · **Estado:** Producción / Auditoría Activa · **Licencia:** Apache-2.0
