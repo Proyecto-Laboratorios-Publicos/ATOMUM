@@ -1,5 +1,4 @@
 
-```python
 from .mappings import MitreMapping
 from .securityanalyzer import SecurityAnalyzer
 from .tactics import MitreTactic
