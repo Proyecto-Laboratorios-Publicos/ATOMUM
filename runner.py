@@ -56,7 +56,7 @@ class AutonomousRunner:
         else:
             self.inference = InferenceService(client=StubInferenceClient())
 
-        self.model_id = setting.MODEL_NAME
+        self.model_id = settings.MODEL_NAME
 
     @staticmethod
     def _parse_proposal_response(raw_text: str, target_file: str, default_goal: str) -> dict:
