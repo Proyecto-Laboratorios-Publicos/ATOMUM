@@ -13,7 +13,7 @@ import os
 import re
 import sys
 from typing import Any, Callable, Dict, Optional
-
+from config.settings import settings
 from atomum.context.service import ContextService
 from atomum.inference.service import InferenceService
 from atomum.inference.stub_inference import StubInferenceClient
