@@ -266,7 +266,7 @@ class AutonomousRunner:
     ) -> dict:
         system_prompt = (
             "Eres un agente líder del equipo autónomo de ingeniería de ATOMUM.py. "
-            "Tu tarea es ayudar a añadir tipado estático y archivo Pylint para cumplir el objetivo: "
+            "Tu tarea es implementar los cambios necesarios en el código para cumplir el objetivo: "
             f"'{goal}'.\n"
             "¡Sé conciso! Innecesariamente limpios intacto ni agregar texto de relleno.\n"
             "No utilices la librería 'os' ni 'subprocess' bajo ninguna circunstancia.\n"
