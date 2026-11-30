@@ -2,6 +2,7 @@ import asyncio
 import signal
 import sys
 import logging
+import uuid
 from atomum.core.config import settings
 from autonomous_loop.core.scheduler import GoalScheduler, Goal
 from autonomous_loop.core.engine import CognitiveEngine
@@ -30,35 +31,36 @@ except ValueError:
 async def autonomous_iteration():
     """Ejecuta una única iteración del ciclo de auto-mejora."""
     logger.info("🔄 Iniciando nueva iteración del bucle autónomo...")
-
+    
     goal: Goal = GoalScheduler.select_next_goal()
     logger.info(f"🎯 Objetivo seleccionado: {goal.description}")
-
+    
     diff = await CognitiveEngine.propose_patch(goal=goal)
     logger.info("🛠️ Parche propuesto por CognitiveEngine.")
-
+    
     patch_proposal = PatchBuilder.build(diff=diff)
     ASTValidator.validate(patch_proposal)
     logger.info("🧱 Parche validado por AST.")
-
+    
     runner = SandboxTestRunner(repo_path=settings.repo_path)
     feedback_payload = runner.run(diff_path=patch_proposal.file_path)
     logger.info("🧪 Pruebas en sandbox ejecutadas.")
-
+    
     feedback = FeedbackCollector(test_result=feedback_payload)
     logger.info(feedback.summary())
-
+    
     policy = AcceptancePolicy()
     if policy.accept(feedback=feedback):
         logger.info("👍 Parche aprobado por la política de aceptación.")
         
         git = GitInterface(repo_path=settings.repo_path)
+        branch_name = f"fix/{goal.description.replace(' ', '-').lower()[:20]}-{uuid.uuid4().hex[:6]}"
+        git.checkout(branch_name, create_new=True)
         git.apply_patch(diff_path=patch_proposal.file_path)
         git.commit(author=settings.default_author, message=f"fix: {goal.description}")
         
         pr_client = GitHubPRClient(token=settings.github_api_key)
         governance = GovernanceController(ScopePolicy(allowed_domains=["github.com", settings.github_repo.split('/')[0]]))
-        
         workflow = ProtectedPullRequestWorkflow(governance=governance, pr_client=pr_client, approval_callback=lambda _decision: True)
         
         result = workflow.request_and_create_pr(
@@ -70,14 +72,12 @@ async def autonomous_iteration():
             body=feedback.to_markdown(),
             approver="automation_gate"
         )
-        
         if result.created:
-            logger.info(f"🚀 PR creado con éxito: #{result.pr_info.get('number')}")
+            logger.info(f"🚀 PR creado con éxito: # {result.pr_info.get('number')}")
         else:
             logger.warning(f"🛑 PR no creado: {result.decision.reason}")
     else:
         logger.info("🛑 Parche rechazado por la política de aceptación.")
-    
     logger.info("✅ Iteración completada con éxito.")
 
 async def main_loop():
