@@ -58,6 +58,7 @@ async def autonomous_iteration():
         git.checkout(branch_name, create_new=True)
         git.apply_patch(diff_path=patch_proposal.file_path)
         git.commit(author=settings.default_author, message=f"fix: {goal.description}")
+        git.push()
         
         pr_client = GitHubPRClient(token=settings.github_api_key)
         governance = GovernanceController(ScopePolicy(allowed_domains=["github.com", settings.github_repo.split('/')[0]]))
