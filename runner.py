@@ -14,10 +14,6 @@ import re
 import sys
 from typing import Any, Callable, Dict, Optional
 
-_ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
-if _ROOT_DIR not in sys.path:
-    sys.path.insert(0, _ROOT_DIR)
-
 from atomum.context.service import ContextService
 from atomum.inference.service import InferenceService
 from atomum.inference.stub_inference import StubInferenceClient
