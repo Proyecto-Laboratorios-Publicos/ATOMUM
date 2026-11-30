@@ -3,6 +3,6 @@
 
 from .mitigation import MitigationEngine
 from .mitre.securityanalyzer import SecurityAnalyzer
-from .core import PortScanner
+from .port_scanner.core import PortScanner
 
 __all__ = ["PortScanner", "SecurityAnalyzer", "MitigationEngine"]
