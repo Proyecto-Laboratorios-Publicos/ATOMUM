@@ -98,7 +98,7 @@ Para ejecutar el sistema localmente o en un entorno cloud (como Streamlit Cloud)
 
 - **GH_TOKEN:** Token de acceso personal con permisos para crear Pull Requests.
 
-- **GROQ_API_KEY:** Clave de API de Groq para el motor de inferencia.
+- **GEMINI_API_KEY:** Clave de API de Groq para el motor de inferencia.
 
 Asegúrate también de que los archivos necesarios para los módulos visuales (como el escáner de puertos) estén correctamente ubicados en sus respectivas carpetas.
 ```
@@ -132,8 +132,8 @@ ATOMUM/
 
 **3. Configurar variables de entorno (o secrets en Streamlit):**
    ```env
-   GROQ_API_KEY=tu_clave_de_api_aqui
-   ATOMUM_LLM_MODEL=openai/gpt-oss-120b
+   GEMINI_API_KEY=tu_clave_de_api_aqui
+   ATOMUM_LLM_MODEL=gemini-2.5-flash
    ```
 **4. Ejecutar la interfaz de control:**
    ```bash
