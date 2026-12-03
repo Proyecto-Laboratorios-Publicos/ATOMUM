@@ -73,8 +73,8 @@ class AtomumEngine:
         self.guardrails = Guardrails()
         self.is_active = True
         self.api_key = (
-            settings.GROQ_API_KEY.get_secret_value()
-            if getattr(settings, "GROQ_API_KEY", None)
+            settings.GEMINI_API_KEY.get_secret_value()
+            if getattr(settings, "GEMINI_API_KEY", None)
             else None
         )
         # Blindaje del modelo activo
