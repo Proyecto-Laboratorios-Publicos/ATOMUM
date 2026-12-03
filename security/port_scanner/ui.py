@@ -24,8 +24,8 @@ try:
     from core.groq_client import call_groq_api
 except ImportError:
 
-    def call_groq_api(prompt: str) -> str:
-        api_key = os.getenv("GROQ_API_KEY", "")
+    def call_gemini_api(prompt: str) -> str:
+        api_key = os.getenv("GEMINI_API_KEY", "")
         if not api_key:
             return "⚠️ `GROQ_API_KEY` no configurada. No se puede generar el informe con IA."
         try:
