@@ -16,7 +16,7 @@ class CognitiveEngine:
     @classmethod
     async def propose_patch(cls, goal: Any) -> str:
         """Solicita al modelo cognitivo un parche en formato unified diff."""
-        client = genai.Client(api_key=settings.gemini_api_key)
+        client = genai.Client(api_key=settings.GEMINI_API_KEY)
         
         context_file = goal.context_files[0] if getattr(goal, "context_files", None) else "desconocido"
         
