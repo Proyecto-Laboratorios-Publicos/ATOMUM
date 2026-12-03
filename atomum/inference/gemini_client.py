@@ -13,11 +13,11 @@ class GeminiInferenceClient:
         self.client = genai.Client()
 
     async def run(self, prompt: str, payload: Dict[str, Any] | List[Any] | str) -> str:
-        """Ejecuta la inferencia utilizando la API de Google Gemini."""
+        """Ejecuta la inferencia de forma asíncrona utilizando la API de Google Gemini."""
         full_content = f"{prompt}\n\nDatos del payload:\n{str(payload)}"
         
         try:
-            response = self.client.models.generate_content(
+            response = await self.client.models.generate_content_async(
                 model='gemini-2.5-flash',
                 contents=full_content,
                 config=types.GenerateContentConfig(
