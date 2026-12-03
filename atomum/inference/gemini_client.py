@@ -1,0 +1,29 @@
+import os
+from typing import Any, Dict, List
+from google import genai
+from google.genai import types
+from atomum.core.config import settings
+
+class GeminiInferenceClient:
+    def __init__(self) -> None:
+        self.api_key = os.getenv("GEMINI_API_KEY")
+        if not self.api_key:
+            raise ValueError("La API key para Gemini no ha sido configurada.")
+        
+        self.client = genai.Client()
+
+    async def run(self, prompt: str, payload: Dict[str, Any] | List[Any] | str) -> str:
+        """Ejecuta la inferencia utilizando la API de Google Gemini."""
+        full_content = f"{prompt}\n\nDatos del payload:\n{str(payload)}"
+        
+        try:
+            response = self.client.models.generate_content(
+                model='gemini-2.5-flash',
+                contents=full_content,
+                config=types.GenerateContentConfig(
+                    temperature=0.7,
+                )
+            )
+            return response.text
+        except Exception as e:
+            raise RuntimeError(f"Error al conectar con Gemini API: {e}")
