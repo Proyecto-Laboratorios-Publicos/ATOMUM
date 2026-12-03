@@ -98,7 +98,7 @@ Para ejecutar el sistema localmente o en un entorno cloud (como Streamlit Cloud)
 
 - **GH_TOKEN:** Token de acceso personal con permisos para crear Pull Requests.
 
-- **GEMINI_API_KEY:** Clave de API de Groq para el motor de inferencia.
+- **GEMINI_API_KEY:** Clave de API de Gemini para el motor de inferencia.
 
 Asegúrate también de que los archivos necesarios para los módulos visuales (como el escáner de puertos) estén correctamente ubicados en sus respectivas carpetas.
 ```
