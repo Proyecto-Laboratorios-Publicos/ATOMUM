@@ -49,7 +49,7 @@ jobs:
           pip install pydantic-settings pytest pytest-asyncio -e .
       - name: Run unit and integration tests
         env:
-          GROQ_API_KEY: "test_stub_key"
+          GEMINI_API_KEY: "test_stub_key"
           DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/atomum_db"
           REDIS_HOST: "localhost"
           REDIS_PORT: "6379"
