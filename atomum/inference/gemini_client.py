@@ -17,7 +17,7 @@ class GeminiInferenceClient:
         
         try:
             response = await self.client.aio.models.generate_content(
-                model='gemini-3.5-flash',
+                model='gemini-3.5-flash-lite',
                 contents=full_content,
                 config=types.GenerateContentConfig(
                     temperature=0.7,
