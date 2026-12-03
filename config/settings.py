@@ -5,7 +5,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     # Claves sensibles protegidas con SecretStr; opcionales para evitar bloqueos en el arranque
-    GROQ_API_KEY: Optional[SecretStr] = Field(
+    GEMINI_API_KEY: Optional[SecretStr] = Field(
         default=None,
         description="Clave de API oficial para el motor Groq",
     )
