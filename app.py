@@ -141,7 +141,7 @@ def run_async(coro):
 
 def sync_runtime_secrets() -> None:
     """Sincroniza secretos de Streamlit Cloud hacia variables de entorno del proceso."""
-    for secret_key in ("GROQ_API_KEY", "ATOMUM_LLM_MODEL", "GH_TOKEN"):
+    for secret_key in ("GEMINI_API_KEY", "ATOMUM_LLM_MODEL", "GH_TOKEN"):
         val = os.getenv(secret_key, "")
         if not val:
             try:
@@ -167,7 +167,7 @@ sync_runtime_secrets()
 @st.cache_resource
 def load_atomum_modular_core():
     context_svc = ContextService()
-    api_key = os.getenv("GROQ_API_KEY", "")
+    api_key = os.getenv("GEMINI_API_KEY", "")
     if api_key and api_key != "test_stub_key":
         inference_engine = InferenceService()
         mode = "Groq Cloud Engine"
