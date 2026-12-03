@@ -1,4 +1,3 @@
-# app.py
 """
 ATOMUM: Centro de Control Autónomo
 Panel principal unificado con Consola Cognitiva, Ciclo de Auto-Mejora y Escáner de Puertos TCP.
@@ -22,7 +21,6 @@ scanner_available = False
 render_port_scanner_tab = None
 try:
     from security.port_scanner.ui import render_port_scanner_tab
-
     scanner_available = True
 except Exception as e:
     scanner_available = False
@@ -38,6 +36,7 @@ except Exception as e:
     pr_guard_ui_available = False
     st.error(f"Error importando pr_ui_helper: {e}")
     st.exception(e)
+
 try:
     from autonomous_loop.github_pr_client import GitHubPRClient
 except Exception as e:
@@ -45,18 +44,9 @@ except Exception as e:
     st.error(f"Error importando github_pr_client: {e}")
     st.exception(e)
 
-
 class _DryRunPullRequestClient:
     """Cliente local/simulado de respaldo cuando se prueba el flujo de aprobación sin publicar PR remoto."""
-
-    def create_pull_request(
-        self,
-        repo: str,
-        head_branch: str,
-        base_branch: str,
-        title: str,
-        body: str,
-    ) -> Dict[str, Any]:
+    def create_pull_request(self, repo: str, head_branch: str, base_branch: str, title: str, body: str, ) -> Dict[str, Any]:
         return {
             "number": 999,
             "repo": repo,
@@ -66,7 +56,6 @@ class _DryRunPullRequestClient:
             "body": body,
             "mode": "dry_run_approved",
         }
-
 
 # -----------------------------------------------------------------
 # Estilos CSS - Cyberpunk Minimalista
@@ -118,10 +107,8 @@ pre {
 }
 """
 
-
 def inject_css(css: str) -> None:
     st.markdown(f"<style>{css}</style>", unsafe_allow_html=True)
-
 
 def run_async(coro):
     """Ejecuta corrutinas del núcleo modular dentro de Streamlit de forma segura."""
@@ -138,7 +125,6 @@ def run_async(coro):
             new_loop.close()
     return loop.run_until_complete(coro)
 
-
 def sync_runtime_secrets() -> None:
     """Sincroniza secretos de Streamlit Cloud hacia variables de entorno del proceso."""
     for secret_key in ("GEMINI_API_KEY", "ATOMUM_LLM_MODEL", "GH_TOKEN"):
@@ -151,7 +137,6 @@ def sync_runtime_secrets() -> None:
         if val:
             os.environ[secret_key] = val
 
-
 # Configuración de la página con layout amplio
 st.set_page_config(
     page_title="ATOMUM - Centro de Control Autónomo",
@@ -162,7 +147,6 @@ st.set_page_config(
 inject_css(CYBERPUNK_CSS)
 sync_runtime_secrets()
 
-
 # Inicializar componentes modulares en caché de sesión
 @st.cache_resource
 def load_atomum_modular_core():
@@ -170,7 +154,7 @@ def load_atomum_modular_core():
     api_key = os.getenv("GEMINI_API_KEY", "")
     if api_key and api_key != "test_stub_key":
         inference_engine = InferenceService()
-        mode = "Groq Cloud Engine"
+        mode = "Gemini Cloud Engine"
     else:
         inference_engine = InferenceService(client=StubInferenceClient())
         mode = "Local Stub Engine"
@@ -178,14 +162,13 @@ def load_atomum_modular_core():
     auto_runner = AutonomousRunner()
     return inference_engine, context_svc, planner, auto_runner, mode
 
-
 inference, context_store, planner, auto_runner, active_mode = load_atomum_modular_core()
-
 
 async def execute_modular_pipeline(instruction: str) -> str:
     await context_store.set("last_instruction", {"prompt": instruction})
     plan = await planner.create_plan(instruction, {"source": "streamlit_ui"})
     model_id = os.getenv("ATOMUM_LLM_MODEL", settings.MODEL_NAME)
+    
     result = await inference.run(
         model_id=model_id,
         payload={
@@ -199,8 +182,10 @@ async def execute_modular_pipeline(instruction: str) -> str:
             "plan": plan,
         },
     )
+    
     if result.get("status") == "error":
         return f"⚠️ Error del motor: {result.get('error_message')}"
+    
     output = (
         result.get("output")
         or result.get("response")
@@ -210,7 +195,6 @@ async def execute_modular_pipeline(instruction: str) -> str:
     )
     await context_store.set("last_output", {"response": output})
     return output
-
 
 # Encabezado principal
 st.markdown(
@@ -232,7 +216,7 @@ tab_ops, tab_self_improve, tab_scanner = st.tabs(
 # PESTAÑA 1: Consola Cognitiva en Tiempo Real
 # -----------------------------------------------------------------
 with tab_ops:
-    with st.form("command_form"):
+    with st.command_form"):
         user_input = st.text_input(
             "Ingresá tu instrucción o comando técnico:",
             placeholder="Ej: genera un esquema en Python...",
@@ -282,7 +266,6 @@ with tab_self_improve:
         "atomum/planning/planner.py",
         "atomum/context/service.py",
     ]
-
     with st.form("self_improve_form"):
         target_file = st.selectbox("Archivo objetivo a auditar/mejorar:", candidate_files)
         custom_file = st.text_input(
@@ -317,6 +300,7 @@ with tab_self_improve:
     if "last_evolution_result" in st.session_state:
         res = st.session_state["last_evolution_result"]
         status = res.get("status")
+
         if status == "pr_opened":
             pr_url = res.get("pr", {}).get("pr_url", "")
             st.success(f"🎉 Pull Request abierto con éxito: {pr_url}")
@@ -324,25 +308,21 @@ with tab_self_improve:
             st.info("✅ Parche validado con AST y Pytest en entorno local (PR omitido por configuración).")
         elif status in ("reverted", "blocked", "error"):
             st.warning(f"⚠️ Ciclo detenido ({status}): {res.get('message')}")
-        st.json(res)
+            st.json(res)
 
     st.markdown("---")
+
     if pr_guard_ui_available and render_protected_pr_section is not None:
         pr_client = None
         if GitHubPRClient is not None and os.getenv("GH_TOKEN"):
             pr_client = GitHubPRClient()
         else:
             if not os.getenv("GH_TOKEN"):
-                st.warning(
-                    "⚠️ No se detectó `GH_TOKEN`: PR Guard operará en modo simulación (`_DryRunPullRequestClient`)."
-                )
+                st.warning("⚠️ No se detectó `GH_TOKEN`: PR Guard operará en modo simulación (`_DryRunPullRequestClient`).")
             pr_client = _DryRunPullRequestClient()
-
         render_protected_pr_section(pr_client=pr_client)
     else:
-        st.info(
-            "💡 Subí `autonomous_loop/pr_guard.py` y `autonomous_loop/pr_ui_helper.py` para activar el control visual de aprobación humana (HITL) sobre PRs."
-        )
+        st.info("💡 Subí `autonomous_loop/pr_guard.py` y `autonomous_loop/pr_ui_helper.py` para activar el control visual de aprobación humana (HITL) sobre PRs.")
 
 # -----------------------------------------------------------------
 # PESTAÑA 3: Escáner de Puertos TCP (Security Suite)
@@ -352,9 +332,7 @@ with tab_scanner:
         render_port_scanner_tab()
     else:
         st.error("❌ El módulo visual del escáner de puertos no pudo inicializarse.")
-        st.info(
-            "💡 Consejo: Asegurate de que los archivos `utils.py`, `core.py` y `ui.py` estén subidos dentro de la carpeta `security/port_scanner/` en GitHub."
-        )
+        st.info("💡 Consejo: Asegurate de que los archivos `utils.py`, `core.py` y `ui.py` estén subidos dentro de la carpeta `security/port_scanner/` en GitHub.")
 
 st.markdown("---")
 st.markdown(f"🧬 *ATOMUM Modular Core v2.0 | Motor Activo: {active_mode}*")
