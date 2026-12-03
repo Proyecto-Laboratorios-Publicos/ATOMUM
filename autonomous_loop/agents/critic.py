@@ -59,7 +59,7 @@ def _fallback_critical_evaluation(directive: str, target: Optional[str], plan: L
     """Genera una evaluación de respaldo determinística si la inferencia LLM falla o está deshabilitada."""
     return CriticReport(
         target=target,
-        verdict="evaluate",
+        verdict="revise",
         summary="Evaluación crítica generada mediante respaldo determinístico debido a indisponibilidad del LLM o falla en la inferencia.",
     )
 
