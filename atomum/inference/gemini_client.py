@@ -14,7 +14,14 @@ class GeminiInferenceClient:
 
     async def run(self, prompt: str, payload: Dict[str, Any] | List[Any] | str) -> Dict[str, Any]:
         """Ejecuta la inferencia de forma asíncrona utilizando la API de Google Gemini."""
-        full_content = f"{prompt}\n\nDatos del payload:\n{str(payload)}\n\nRESPUESTA REQUERIDA: Debes responder EXCLUSIVAMENTE con un objeto JSON plano que contenga los resultados solicitados, sin incluir un bloque 'plan' ni pasos intermedios."
+        full_content = f"{prompt}\n\nDatos del payload:\n{str(payload)}"
+        
+        system_instruction = (
+            "Eres un motor de inferencia que debe responder EXCLUSIVAMENTE con un JSON plano. "
+            "No incluyas introducciones, bloques de código markdown (```json), ni notas explicativas. "
+            "La respuesta debe ser solo el objeto JSON con las claves y valores solicitados."
+        )
+        
         try:
             response = await self.client.aio.models.generate_content(
                 model='gemini-3.5-flash-lite',
@@ -22,8 +29,18 @@ class GeminiInferenceClient:
                 config=types.GenerateContentConfig(
                     temperature=0.7,
                     response_mime_type="application/json",
+                    system_instruction=system_instruction
                 )
             )
-            return json.loads(response.text)
+            
+            # Limpieza adicional por si el modelo incluye markdown a pesar de la instrucción
+            text = response.text.strip()
+            if text.startswith("```json"):
+                text = text[7:]
+            if text.endswith("```"):
+                text = text[:-3]
+            text = text.strip()
+                
+            return json.loads(text)
         except Exception as e:
             raise RuntimeError(f"Error al conectar con Gemini API: {e}")
