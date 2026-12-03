@@ -41,7 +41,7 @@ class Settings(BaseSettings):
         extra="ignore"
     )
 
-    @field_validator("GROQ_API_KEY", mode="before")
+    @field_validator("GEMINI_API_KEY", mode="before")
     @classmethod
     def normalize_empty_api_key(cls, v: object) -> object:
         if isinstance(v, str) and not v.strip():
