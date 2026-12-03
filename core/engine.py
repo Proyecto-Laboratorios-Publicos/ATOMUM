@@ -219,7 +219,7 @@ class AtomumEngine:
 
         evidence = ValidatedEvidence(
             source_tool=source_tool,
-            target: target,
+            target=target,
             port=port,
             protocol=protocol,
             observed_data=observed_data,
