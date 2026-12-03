@@ -165,7 +165,7 @@ def _llm_coding_plan(
     prior_context: dict[str, Any],
 ) -> CodingAgentReport | None:
     """Usa Groq para proponer cambios de código estructurados si hay API key."""
-    api_key = os.getenv("GROQ_API_KEY")
+    api_key = os.getenv("gemini_api_key")
     if not api_key:
         return None
 
