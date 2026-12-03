@@ -9,8 +9,7 @@ class GeminiInferenceClient:
         self.api_key = os.getenv("GEMINI_API_KEY")
         if not self.api_key:
             raise ValueError("La API key para Gemini no ha sido configurada.")
-        
-        self.client = genai.Client()
+        self.client = genai.Client(api_key=self.api_key)
 
     async def run(self, prompt: str, payload: Dict[str, Any] | List[Any] | str) -> str:
         """Ejecuta la inferencia de forma asíncrona utilizando la API de Google Gemini."""
