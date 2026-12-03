@@ -131,7 +131,7 @@ class AtomumEngine:
             self.governance.emergency_stop.record_error(is_error=True)
         raise TimeoutError("La ejecución excedió el tiempo límite permitido.")
 
-    def process_instruction(self, instruction: str) -> str:
+    async def process_instruction(self, instruction: str) -> str:
         """Procesa una directiva técnica aplicando guardarraíses, control de parada y modelo activo."""
         if not instruction or not isinstance(instruction, str):
             return "Directiva vacía o inválida recibida."
@@ -166,7 +166,7 @@ class AtomumEngine:
                     "Responde de forma directa, técnica y analítica."
                 )
                 
-                response = self.client.models.generate_content(
+                response = await self.client.aio.models.generate_content(
                     model=active_model,
                     contents=f"{system_prompt}\n\nDato de instrucción:\n{cleaned_instruction}",
                     config=types.GenerateContentConfig(
