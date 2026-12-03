@@ -7,10 +7,10 @@ class Settings(BaseSettings):
     # Claves sensibles protegidas con SecretStr; opcionales para evitar bloqueos en el arranque
     GEMINI_API_KEY: Optional[SecretStr] = Field(
         default=None,
-        description="Clave de API oficial para el motor Groq",
+        description="Clave de API oficial para el motor GEMINI",
     )
     MODEL_NAME: str = Field(
-        default="openai/gpt-oss-120b",
+        default="gemini-2.5-flash",
         description="Modelo LLM predeterminado",
     )
     
