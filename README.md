@@ -62,7 +62,7 @@ El núcleo de ATOMUM desacopla el razonamiento de la ejecución mediante una arq
 
 - Streamlit (Interfaz gráfica de operaciones en tiempo real)
 
-- Groq API SDK (Inferencia ultrarrápida con modelos optimizados)
+- Google GenAI SDK (Inferencia avanzada con modelos cognitivos)
 
 - Aiohttp & Aiohttp-Retry (Gestión de red asíncrona de alto rendimiento)
 
