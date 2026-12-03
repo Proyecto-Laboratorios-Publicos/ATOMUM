@@ -50,7 +50,7 @@ class AutonomousRunner:
         )
         self.pr_approval_callback = pr_approval_callback
 
-        api_key = os.getenv("GROQ_API_KEY", "")
+        api_key = os.getenv("GEMINI_API_KEY", "")
         if api_key and api_key != "test_stub_key":
             self.inference = InferenceService()
         else:
