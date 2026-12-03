@@ -1,6 +1,5 @@
-"""
-Motor Cognitivo Principal de ATOMUM (AtomumEngine).
-Orquesta la seguridad, las llamadas al modelo cognitivo de Groq, la ejecución aislada,
+""" Motor Cognitivo Principal de ATOMUM (AtomumEngine).
+Orquesta la seguridad, las llamadas al modelo cognitivo de Gemini, la ejecución aislada, 
 la gobernanza de alcance/parada de emergencia y los sobres de evidencia auditable.
 """
 
@@ -16,8 +15,8 @@ root_dir = os.path.dirname(current_dir)
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
-from groq import Groq
-
+from google import genai
+from google.genai import types
 from config.settings import settings
 from core.guardrails import Guardrails, GuardrailViolation, validate_user_code
 from core.http_client import AsyncHttpClient
@@ -33,13 +32,11 @@ try:
         ScopePolicy,
         ValidatedEvidence,
     )
-
     _HAS_GOVERNANCE = True
 except ImportError:
     _HAS_GOVERNANCE = False
 
 log = get_logger("atomum.engine")
-
 
 def _isolated_execution_worker(source_code: str, conn) -> None:
     """Función que se ejecuta en un proceso hijo aislado para evitar riesgos en el proceso principal."""
@@ -49,17 +46,14 @@ def _isolated_execution_worker(source_code: str, conn) -> None:
         # Diccionario local de ejecución controlado
         local_scope: Dict[str, Any] = {}
         exec(source_code, {"__builtins__": {}}, local_scope)
-        conn.send(
-            (
-                "SUCCESS",
-                local_scope.get("result", "Ejecución completada sin retorno explícito"),
-            )
-        )
+        conn.send((
+            "SUCCESS",
+            local_scope.get("result", "Ejecución completada sin retorno explícito"),
+        ))
     except Exception as e:
         conn.send(("ERROR", str(e)))
     finally:
         conn.close()
-
 
 class AtomumEngine:
     """Núcleo cognitivo y de ejecución segura de ATOMUM."""
@@ -73,10 +67,11 @@ class AtomumEngine:
         self.guardrails = Guardrails()
         self.is_active = True
         self.api_key = (
-            settings.GEMINI_API_KEY.get_secret_value()
-            if getattr(settings, "GEMINI_API_KEY", None)
+            settings.gemini_api_key.get_secret_value()
+            if getattr(settings, "gemini_api_key", None)
             else None
         )
+        
         # Blindaje del modelo activo
         self.model_name = settings.MODEL_NAME
         self.http_client = AsyncHttpClient(
@@ -96,14 +91,14 @@ class AtomumEngine:
 
         if self.api_key:
             try:
-                self.client: Optional[Groq] = Groq(api_key=self.api_key)
-                log.info("Cliente oficial de Groq inicializado con éxito.")
+                self.client = genai.Client(api_key=self.api_key)
+                log.info("Cliente oficial de Gemini inicializado con éxito.")
             except Exception as e:
                 self.client = None
-                log.error(f"No se pudo inicializar el cliente de Groq: {e}")
+                log.error(f"No se pudo inicializar el cliente de Gemini: {e}")
         else:
             self.client = None
-            log.warning("No se encontró API Key de Groq configurada en Settings (Modo Local).")
+            log.warning("No se encontró API Key de Gemini configurada en Settings (Modo Local).")
 
     def execute_code_safely(self, source_code: str, timeout: float = 5.0) -> Any:
         """Ejecuta código de manera aislada utilizando un proceso hijo con control de tiempo límite."""
@@ -154,11 +149,11 @@ class AtomumEngine:
             )
             if injection_hit:
                 return f"Ejecución detenida por señal de inyección/override: {injection_hit}"
-
-            self.governance.emergency_stop.record_step()
-            if self.governance.emergency_stop.is_triggered:
-                reason = self.governance.emergency_stop.status.get("reason") or "Límite excedido"
-                return f"Ejecución detenida por EmergencyStop: {reason}"
+            
+        self.governance.emergency_stop.record_step()
+        if self.governance.emergency_stop.is_triggered:
+            reason = self.governance.emergency_stop.status.get("reason") or "Límite excedido"
+            return f"Ejecución detenida por EmergencyStop: {reason}"
 
         if not self.guardrails.validate_action(cleaned_instruction):
             return "Ejecución denegada por los guardarraíses de seguridad."
@@ -166,31 +161,30 @@ class AtomumEngine:
         if self.client:
             try:
                 active_model = settings.MODEL_NAME
-                completion = self.client.chat.completions.create(
-                    model=active_model,
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": (
-                                "Actúas como el núcleo cognitivo autónomo de ATOMUM. "
-                                "Responde de forma directa, técnica y analítica."
-                            ),
-                        },
-                        {"role": "user", "content": cleaned_instruction},
-                    ],
-                    temperature=0.2,
-                    max_tokens=settings.MAX_TOKENS,
+                system_prompt = (
+                    "Actúas como el núcleo cognitivo autónomo de ATOMUM. "
+                    "Responde de forma directa, técnica y analítica."
                 )
+                
+                response = self.client.models.generate_content(
+                    model=active_model,
+                    contents=f"{system_prompt}\n\nDato de instrucción:\n{cleaned_instruction}",
+                    config=types.GenerateContentConfig(
+                        temperature=0.2,
+                        max_output_tokens=getattr(settings, "MAX_TOKENS", 1024),
+                    )
+                )
+                
                 if self.governance:
                     self.governance.emergency_stop.record_error(is_error=False)
-                return completion.choices[0].message.content
+                return response.text
             except Exception as e:
                 if self.governance:
                     self.governance.emergency_stop.record_error(is_error=True)
-                log.error(f"Fallo en la llamada al SDK de Groq: {e}")
-                return f"Fallo en la llamada al SDK de Groq: {e}"
+                log.error(f"Fallo en la llamada al SDK de Gemini: {e}")
+                return f"Fallo en la llamada al SDK de Gemini: {e}"
 
-        return "Modo Autónomo Local: Falta configurar la API Key de Groq."
+        return "Modo Autónomo Local: Falta configurar la API Key de Gemini."
 
     def build_finding_envelope(
         self,
@@ -220,11 +214,12 @@ class AtomumEngine:
             }
 
         if raw_excerpt:
-            self.governance.emergency_stop.inspect_text_for_injection(raw_excerpt) if self.governance else None
+            if self.governance:
+                self.governance.emergency_stop.inspect_text_for_injection(raw_excerpt)
 
         evidence = ValidatedEvidence(
             source_tool=source_tool,
-            target=target,
+            target: target,
             port=port,
             protocol=protocol,
             observed_data=observed_data,
@@ -257,7 +252,6 @@ class AtomumEngine:
 # Umbrales de severidad que disparan alerta
 ALERT_SEVERITIES = {"CRITICAL", "HIGH"}
 
-
 def _flatten_findings(report: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Convierte la estructura anidada del JSON (p.ej. por archivo) en una lista plana."""
     flat: List[Dict[str, Any]] = []
@@ -269,21 +263,18 @@ def _flatten_findings(report: Dict[str, Any]) -> List[Dict[str, Any]]:
             flat.append(issue_copy)
     return flat
 
-
 def process_security_report(report: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """
-    Analiza el JSON del escáner y devuelve una lista de hallazgos que superan los umbrales
-    definidos (CRITICAL / HIGH). Además, envía los datos al motor cognitivo de Groq
-    utilizando siempre el modelo activo en settings.
+    """Analiza el JSON del escáner y devuelve una lista de hallazgos que superan los umbrales definidos (CRITICAL / HIGH). 
+    Además, envía los datos al motor cognitivo de Gemini utilizando siempre el modelo activo en settings.
     """
     flat_findings = _flatten_findings(report)
     alerts = [f for f in flat_findings if f.get("severity") in ALERT_SEVERITIES]
 
-    # Integración opcional con Groq (cognitivo)
-    groq_key = os.getenv("GROQ_API_KEY")
-    if groq_key and alerts:
+    # Integración opcional con Gemini (cognitivo)
+    gemini_key = os.getenv("GEMINI_API_KEY")
+    if gemini_key and alerts:
         try:
-            client = Groq(api_key=groq_key)
+            client = genai.Client(api_key=gemini_key)
             prompt = (
                 "You are a security analyst. For each of the following findings, "
                 "provide a concise remediation recommendation (max 2 sentences).\n\n"
@@ -292,20 +283,23 @@ def process_security_report(report: Dict[str, Any]) -> List[Dict[str, Any]]:
                 prompt += (
                     f"{i}. [{a['severity']}] {a['id']} in {a['file']}: {a['title']}\n"
                 )
-
+            
             # Blindaje absoluto del modelo en el análisis de seguridad
-            active_security_model = settings.MODEL_NAME
-            response = client.chat.completions.create(
+            active_security_model = getattr(settings, "MODEL_NAME", "gemini-2.5-flash")
+            
+            response = client.models.generate_content(
                 model=active_security_model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.2,
-                max_tokens=1024,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    temperature=0.2,
+                    max_output_tokens=1024,
+                )
             )
-            content = response.choices[0].message.content or ""
-            recommendations = content.strip().splitlines()
+            
+            recommendations = response.text.strip().splitlines()
             for rec, alert in zip(recommendations, alerts):
                 alert["remediation"] = rec.partition(".")[2].strip() or rec.strip()
         except Exception as e:
-            log.warning(f"Integración con Groq falló: {e}")
-
+            log.warning(f"Integración con Gemini falló: {e}")
+            
     return alerts
