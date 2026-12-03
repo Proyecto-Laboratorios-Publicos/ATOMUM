@@ -9,8 +9,8 @@ inference_svc = InferenceService()
 
 @router.get("/health")
 async def health_check() -> Dict[str, str]:
-    if not settings.groq_api_key:
-        raise HTTPException(status_code=503, detail="GROQ_API_KEY no configurada")
+    if not settings.gemini_api_key:
+        raise HTTPException(status_code=503, detail="GEMINI_API_KEY no configurada")
     return {"service": "inference", "status": "ok"}
 
 @router.post("/run")
