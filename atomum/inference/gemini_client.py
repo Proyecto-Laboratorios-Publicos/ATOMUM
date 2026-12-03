@@ -14,7 +14,7 @@ class GeminiInferenceClient:
 
     async def run(self, prompt: str, payload: Dict[str, Any] | List[Any] | str) -> Dict[str, Any]:
         """Ejecuta la inferencia de forma asíncrona utilizando la API de Google Gemini."""
-        full_content = f"{prompt}\n\nDatos del payload:\n{str(payload)}"
+        full_content = f"{prompt}\n\nDatos del payload:\n{str(payload)}\n\nRESPUESTA REQUERIDA: Debes responder EXCLUSIVAMENTE con un objeto JSON plano que contenga los resultados solicitados, sin incluir un bloque 'plan' ni pasos intermedios."
         try:
             response = await self.client.aio.models.generate_content(
                 model='gemini-3.5-flash-lite',
