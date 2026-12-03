@@ -1,7 +1,7 @@
 """
 Interfaz visual para el Escáner de Puertos TCP de ATOMUM con Banner Grabbing,
 resolución previa de DNS, correlación de CVEs, criticidad por colores,
-Resumen Ejecutivo con IA (Groq) y Exportación Multiformato (CSV, JSON, Word, PDF, HTML).
+Resumen Ejecutivo con IA (Gemini) y Exportación Multiformato (CSV, JSON, Word, PDF, HTML).
 """
 
 import asyncio
@@ -16,35 +16,28 @@ from typing import Any, Dict, List
 
 import pandas as pd
 import streamlit as st
-
 from security.port_scanner.core import BannerResult, PortResult, PortScanner
 from security.port_scanner.utils import parse_port_range, validate_target
+from config.settings import settings
 
-try:
-    from core.groq_client import call_groq_api
-except ImportError:
+def call_gemini_api(prompt: str) -> str:
+    """Ejecuta la inferencia utilizando la API de Google Gemini para el informe del escáner."""
+    api_key = os.getenv("GEMINI_API_KEY", "")
+    if not api_key:
+        return "⚠️ `GEMINI_API_KEY` no configurada. No se puede generar el informe con IA."
+    try:
+        from google import genai
+        from google.genai import types
 
-    def call_gemini_api(prompt: str) -> str:
-        api_key = os.getenv("GEMINI_API_KEY", "")
-        if not api_key:
-            return "⚠️ `GEMINI_API_KEY` no configurada. No se puede generar el informe con IA."
-        try:
-            from groq import Groq
-            from config.settings import settings
-
-            client = Groq(api_key=api_key)
-            target_model = os.getenv(
-                "ATOMUM_LLM_MODEL",
-                getattr(settings, "MODEL_NAME", "llama3-70b-8192"),
-            )
-            resp = client.chat.completions.create(
-                model=target_model,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=8192,
-            )
-            return resp.choices[0].message.content or "Sin respuesta del modelo."
-        except Exception as exc:
-            return f"⚠️ Error al consultar Groq API: {exc}"
+        client = genai.Client(api_key=api_key)
+        
+        response = client.models.generate_content(
+            model=getattr(settings, "MODEL_NAME", "gemini-2.5-flash"),
+            contents=prompt,
+        )
+        return response.text
+    except Exception as exc:
+        return f"⚠️ Error al conectar con Gemini API: {exc}"
 
 
 HIGH_RISK_PORTS = {21, 22, 23, 445, 1433, 3389, 6379, 27017}
@@ -55,10 +48,15 @@ def _classify_risk(port: int, vulns_text: str) -> str:
     """Clasifica el riesgo combinando exposición por puerto y señales de vulnerabilidad."""
     vulns_upper = vulns_text.upper()
     if port in HIGH_RISK_PORTS or any(
-        token in vulns_upper for token in ("CRÍTICO", "BACKDOOR", "SIN CIFRADO", "CVE-2011-")
+        token in vulns_upper
+        for token in ("CRÍTICO", "BACKDOOR", "SIN CIFRADO", "CVE-2011-")
     ):
         return "🔴 Alto"
-    if port in MEDIUM_RISK_PORTS or "CVE-" in vulns_upper or "VERIFICAR" in vulns_upper:
+    if (
+        port in MEDIUM_RISK_PORTS
+        or "CVE-" in vulns_upper
+        or "VERIFICAR" in vulns_upper
+    ):
         return "🟡 Medio"
     return "🟢 Bajo"
 
@@ -76,7 +74,9 @@ def _clean_risk_label(risk_value: str) -> str:
 
 def _safe_filename_part(value: str) -> str:
     """Genera un segmento seguro para nombres de archivos descargables."""
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (value or "target").strip())
+    cleaned = re.sub(
+        r"[^A-Za-z0-9._-]+", "_", (value or "target").strip()
+    )
     return cleaned.strip("._") or "target"
 
 
@@ -97,12 +97,19 @@ def _normalize_report_line(line_text: str) -> str:
     return cleaned.strip()
 
 
-def _build_docx_bytes(target: str, elapsed: float, results: List[Dict[str, Any]], ai_report: str) -> bytes:
+def _build_docx_bytes(
+    target: str,
+    elapsed: float,
+    results: List[Dict[str, Any]],
+    ai_report: str,
+) -> bytes:
     from docx import Document
 
     doc = Document()
     doc.add_heading(f"Reporte de Auditoría ATOMUM: {target}", 0)
-    doc.add_paragraph(f"Fecha de ejecución: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    doc.add_paragraph(
+        f"Fecha de ejecución: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+    )
     doc.add_paragraph(f"Tiempo de escaneo: {elapsed:.2f} segundos")
 
     doc.add_heading("Hallazgos de Puertos Abiertos", level=1)
@@ -116,14 +123,20 @@ def _build_docx_bytes(target: str, elapsed: float, results: List[Dict[str, Any]]
         )
 
     if ai_report:
-        doc.add_heading("Informe Ejecutivo y Hardening (Groq AI)", level=1)
+        doc.add_heading("Informe Ejecutivo y Hardening (Gemini AI)", level=1)
         for line_text in ai_report.split("\n"):
             stripped = line_text.strip()
             if not stripped:
                 continue
             if stripped.startswith("|"):
-                parts = [p.strip() for p in stripped.split("|") if p.strip()]
-                if len(parts) >= 4 and "Prioridad" not in parts[0] and "---" not in parts[0]:
+                parts = [
+                    p.strip() for p in stripped.split("|") if p.strip()
+                ]
+                if (
+                    len(parts) >= 4
+                    and "Prioridad" not in parts[0]
+                    and "---" not in parts[0]
+                ):
                     row_str = f"[{parts[0]}] {parts[1]} (Responsable: {parts[2]} | Plazo: {parts[3]})"
                     doc.add_paragraph(row_str, style="List Bullet")
                 continue
@@ -133,11 +146,20 @@ def _build_docx_bytes(target: str, elapsed: float, results: List[Dict[str, Any]]
                 continue
             if any(
                 cleaned_text.startswith(prefix)
-                for prefix in ("1.", "2.", "3.", "4.", "5.", "Conclusión")
+                for prefix in (
+                    "1.",
+                    "2.",
+                    "3.",
+                    "4.",
+                    "5.",
+                    "Conclusión",
+                )
             ):
                 doc.add_heading(cleaned_text, level=2)
             elif cleaned_text.startswith(("-", "•")):
-                doc.add_paragraph(cleaned_text.lstrip("- •"), style="List Bullet")
+                doc.add_paragraph(
+                    cleaned_text.lstrip("- •"), style="List Bullet"
+                )
             else:
                 doc.add_paragraph(cleaned_text)
 
@@ -147,15 +169,27 @@ def _build_docx_bytes(target: str, elapsed: float, results: List[Dict[str, Any]]
     return bio.getvalue()
 
 
-def _build_pdf_bytes(target: str, elapsed: float, results: List[Dict[str, Any]], ai_report: str) -> bytes:
+def _build_pdf_bytes(
+    target: str,
+    elapsed: float,
+    results: List[Dict[str, Any]],
+    ai_report: str,
+) -> bytes:
     from fpdf import FPDF
 
     pdf = FPDF()
     pdf.add_page()
     pdf.set_margins(left=10, top=10, right=10)
-    pdf.set_font("Arial", "B", 16)
-    pdf.cell(190, 10, f"ATOMUM Security Audit: {target}".encode("latin-1", "replace").decode("latin-1"), ln=True)
 
+    pdf.set_font("Arial", "B", 16)
+    pdf.cell(
+        190,
+        10,
+        f"ATOMUM Security Audit: {target}".encode(
+            "latin-1", "replace"
+        ).decode("latin-1"),
+        ln=True,
+    )
     pdf.set_font("Arial", "", 10)
     pdf.cell(
         190,
@@ -179,11 +213,18 @@ def _build_pdf_bytes(target: str, elapsed: float, results: List[Dict[str, Any]],
         pdf.set_font("Arial", "B", 12)
         pdf.cell(190, 10, "AI Security Recommendations:", ln=True)
         pdf.set_font("Arial", "", 8)
+
         for line_text in ai_report.split("\n"):
             stripped = line_text.strip()
             if stripped.startswith("|"):
-                parts = [p.strip() for p in stripped.split("|") if p.strip()]
-                if len(parts) >= 4 and "Prioridad" not in parts[0] and "---" not in parts[0]:
+                parts = [
+                    p.strip() for p in stripped.split("|") if p.strip()
+                ]
+                if (
+                    len(parts) >= 4
+                    and "Prioridad" not in parts[0]
+                    and "---" not in parts[0]
+                ):
                     raw_line = f"- [{parts[0]}] {parts[1]} (Resp: {parts[2]} | Plazo: {parts[3]})"
                 else:
                     continue
@@ -200,15 +241,24 @@ def _build_pdf_bytes(target: str, elapsed: float, results: List[Dict[str, Any]],
     return bytes(pdf.output())
 
 
-def _build_html_report(target: str, elapsed: float, results: List[Dict[str, Any]], ai_report: str) -> str:
+def _build_html_report(
+    target: str,
+    elapsed: float,
+    results: List[Dict[str, Any]],
+    ai_report: str,
+) -> str:
     total_ports_count = len(results)
     high_risks_count = sum(
-        1 for r in results if "ALTO" in _clean_risk_label(str(r["Riesgo"])).upper()
+        1
+        for r in results
+        if "ALTO" in _clean_risk_label(str(r["Riesgo"])).upper()
     )
     med_low_count = total_ports_count - high_risks_count
 
     safe_target = html.escape(str(target), quote=True)
-    safe_timestamp = html.escape(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), quote=True)
+    safe_timestamp = html.escape(
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S"), quote=True
+    )
 
     port_cards_html = ""
     for r in results:
@@ -248,7 +298,7 @@ def _build_html_report(target: str, elapsed: float, results: List[Dict[str, Any]
         safe_ai_report = html.escape(ai_report, quote=True)
         ai_section_html = (
             '<h2 onclick="toggleSection(\'aiSection\')" style="margin-top: 25px;">'
-            "🤖 Informe Ejecutivo y Hardening (Groq AI) <span>▼</span></h2>"
+            "🤖 Informe Ejecutivo y Hardening (Gemini AI) <span>▼</span></h2>"
             '<div id="aiSection" class="collapsible-content" style="max-height: 2000px;">'
             '<div class="ai-wrapper">'
             '<button id="copyBtn" class="copy-btn" onclick="copyAiReport()">📋 Copiar Informe</button>'
@@ -259,214 +309,133 @@ def _build_html_report(target: str, elapsed: float, results: List[Dict[str, Any]
     return f"""<!DOCTYPE html>
 <html lang="es">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Reporte de Auditoría ATOMUM: {safe_target}</title>
-  <style>
-    :root {{
-      --bg-main: #0d1117;
-      --bg-card: #161b22;
-      --bg-hover: #21262d;
-      --border-color: #30363d;
-      --text-main: #c9d1d9;
-      --text-muted: #8b949e;
-      --accent-blue: #58a6ff;
-      --risk-high: #f85149;
-      --risk-med: #d29922;
-      --risk-low: #3fb950;
-    }}
-    body {{
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      background-color: var(--bg-main);
-      color: var(--text-main);
-      margin: 0;
-      padding: 30px;
-      line-height: 1.6;
-    }}
-    .container {{
-      max-width: 1050px;
-      margin: auto;
-      background: var(--bg-card);
-      padding: 40px;
-      border-radius: 12px;
-      border: 1px solid var(--border-color);
-      box-shadow: 0 8px 24px rgba(0,0,0,0.6);
-    }}
-    header {{
-      border-bottom: 2px solid var(--border-color);
-      padding-bottom: 20px;
-      margin-bottom: 25px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 15px;
-    }}
-    h1 {{ color: var(--accent-blue); font-size: 26px; margin: 0; }}
-    .kpi-container {{
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-      gap: 15px;
-      margin-bottom: 30px;
-    }}
-    .kpi-card {{
-      background: var(--bg-hover);
-      border: 1px solid var(--border-color);
-      border-radius: 8px;
-      padding: 15px;
-      text-align: center;
-    }}
-    .kpi-value {{
-      font-size: 24px;
-      font-weight: bold;
-      font-family: monospace;
-      color: var(--accent-blue);
-      margin-top: 5px;
-    }}
-    .kpi-value.danger {{ color: var(--risk-high); }}
-    .kpi-title {{
-      font-size: 12px;
-      color: var(--text-muted);
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-    }}
-    h2 {{
-      color: #7ee787;
-      font-size: 18px;
-      border-bottom: 1px solid var(--border-color);
-      padding-bottom: 8px;
-      margin-top: 35px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      cursor: pointer;
-      user-select: none;
-    }}
-    .port-grid {{ display: grid; grid-template-columns: 1fr; gap: 12px; margin-bottom: 25px; }}
-    .port-card {{
-      background: var(--bg-hover);
-      border: 1px solid var(--border-color);
-      border-radius: 8px;
-      padding: 15px 20px;
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      transition: border-color 0.2s;
-    }}
-    .port-card:hover {{ border-color: var(--accent-blue); }}
-    .port-badge {{ font-weight: bold; font-family: monospace; font-size: 15px; color: var(--accent-blue); }}
-    .risk-tag {{ padding: 4px 10px; border-radius: 4px; font-size: 12px; font-weight: bold; text-transform: uppercase; }}
-    .risk-high {{ background: rgba(248, 81, 73, 0.15); color: var(--risk-high); border: 1px solid var(--risk-high); }}
-    .risk-med {{ background: rgba(210, 153, 34, 0.15); color: var(--risk-med); border: 1px solid var(--risk-med); }}
-    .risk-low {{ background: rgba(63, 185, 80, 0.15); color: var(--risk-low); border: 1px solid var(--risk-low); }}
-    .ai-wrapper {{ position: relative; margin-top: 15px; }}
-    .copy-btn {{
-      position: absolute;
-      top: 12px;
-      right: 12px;
-      background: #30363d;
-      color: var(--text-main);
-      border: 1px solid var(--border-color);
-      padding: 6px 12px;
-      border-radius: 6px;
-      font-size: 12px;
-      cursor: pointer;
-      transition: background 0.2s;
-    }}
-    .copy-btn:hover {{ background: var(--accent-blue); color: #fff; }}
-    .ai-report {{
-      background: var(--bg-main);
-      border: 1px solid var(--border-color);
-      border-radius: 8px;
-      padding: 25px;
-      padding-top: 45px;
-      white-space: pre-wrap;
-      font-size: 13.5px;
-      color: #d2d6dc;
-      font-family: ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace;
-      max-height: 600px;
-      overflow-y: auto;
-    }}
-    .collapsible-content {{ overflow: hidden; transition: max-height 0.3s ease-out; }}
-    footer {{
-      margin-top: 45px;
-      text-align: center;
-      font-size: 12px;
-      color: var(--text-muted);
-      border-top: 1px solid var(--border-color);
-      padding-top: 20px;
-    }}
-  </style>
-  <script>
-    function toggleSection(id) {{
-      var content = document.getElementById(id);
-      if (content.style.maxHeight) {{
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Reporte de Auditoría ATOMUM: {safe_target}</title>
+<style>
+:root {{
+    --bg-main: #0d1117; --bg-card: #161b22; --bg-hover: #21262d; 
+    --border-color: #30363d; --text-main: #c9d1d9; --text-muted: #8b949e; 
+    --accent-blue: #58a6ff; --risk-high: #f85149; --risk-med: #d29922; --risk-low: #3fb950;
+}}
+body {{
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background-color: var(--bg-main); color: var(--text-main); margin: 0; padding: 30px; line-height: 1.6;
+}}
+.container {{
+    max-width: 1050px; margin: auto; background: var(--bg-card); padding: 40px;
+    border-radius: 12px; border: 1px solid var(--border-color); box-shadow: 0 8px 24px rgba(0,0,0,0.6);
+}}
+header {{
+    border-bottom: 2px solid var(--border-color); padding-bottom: 20px;
+    margin-bottom: 25px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 15px;
+}}
+h1 {{ color: var(--accent-blue); font-size: 26px; margin: 0; }}
+.kpi-container {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 15px; margin-bottom: 30px; }}
+.kpi-card {{ background: var(--bg-hover); border: 1px solid var(--border-color); border-radius: 8px; padding: 15px; text-align: center; }}
+.kpi-value {{ font-size: 24px; font-weight: bold; font-family: monospace; color: var(--accent-blue); margin-top: 5px; }}
+.kpi-value.danger {{ color: var(--risk-high); }}
+.kpi-title {{ font-size: 12px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; }}
+h2 {{
+    color: #7ee787; font-size: 18px; border-bottom: 1px solid var(--border-color); padding-bottom: 8px;
+    margin-top: 35px; display: flex; justify-content: space-between; align-items: center; cursor: pointer; user-select: none;
+}}
+.port-grid {{ display: grid; grid-template-columns: 1fr; gap: 12px; margin-bottom: 25px; }}
+.port-card {{
+    background: var(--bg-hover); border: 1px solid var(--border-color); border-radius: 8px; padding: 15px 20px;
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; transition: border-color 0.2s;
+}}
+.port-card:hover {{ border-color: var(--accent-blue); }}
+.port-badge {{ font-weight: bold; font-family: monospace; font-size: 15px; color: var(--accent-blue); }}
+.risk-tag {{ padding: 4px 10px; border-radius: 4px; font-size: 12px; font-weight: bold; text-transform: uppercase; }}
+.risk-high {{ background: rgba(248, 81, 73, 0.15); color: var(--risk-high); border: 1px solid var(--risk-high); }}
+.risk-med {{ background: rgba(210, 153, 34, 0.15); color: var(--risk-med); border: 1px solid var(--risk-med); }}
+.risk-low {{ background: rgba(63, 185, 80, 0.15); color: var(--risk-low); border: 1px solid var(--risk-low); }}
+.ai-wrapper {{ position: relative; margin-top: 15px; }}
+.copy-btn {{
+    position: absolute; top: 12px; right: 12px; background: #30363d; color: var(--text-main);
+    border: 1px solid var(--border-color); padding: 6px 12px; border-radius: 6px; font-size: 12px; cursor: pointer; transition: background 0.2s;
+}}
+.copy-btn:hover {{ background: var(--accent-blue); color: #fff; }}
+.ai-report {{
+    background: var(--bg-main); border: 1px solid var(--border-color); border-radius: 8px; padding: 25px; padding-top: 45px;
+    white-space: pre-wrap; font-size: 13.5px; color: #d2d6dc; font-family: ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace;
+    max-height: 600px; overflow-y: auto;
+}}
+.collapsible-content {{ overflow: hidden; transition: max-height 0.3s ease-out; }}
+footer {{
+    margin-top: 45px; text-align: center; font-size: 12px; color: var(--text-muted);
+    border-top: 1px solid var(--border-color); padding-top: 20px;
+}}
+</style>
+<script>
+function toggleSection(id) {{
+    var content = document.getElementById(id);
+    if (content.style.maxHeight) {{
         content.style.maxHeight = null;
-      }} else {{
+    }} else {{
         content.style.maxHeight = content.scrollHeight + "px";
-      }}
     }}
-    function copyAiReport() {{
-      var text = document.getElementById("aiReportText").innerText;
-      navigator.clipboard.writeText(text).then(function() {{
+}}
+function copyAiReport() {{
+    var text = document.getElementById("aiReportText").innerText;
+    navigator.clipboard.writeText(text).then(function() {{
         var btn = document.getElementById("copyBtn");
         btn.innerText = "¡Copiado! ✅";
-        setTimeout(function() {{ btn.innerText = "📋 Copiar Informe"; }}, 2000);
-      }});
-    }}
-  </script>
+        setTimeout(function() {{
+            btn.innerText = "📋 Copiar Informe";
+        }}, 2000);
+    }});
+}}
+</script>
 </head>
 <body>
-  <div class="container">
-    <header>
-      <div>
-        <h1>🛡️ Reporte de Auditoría ATOMUM</h1>
-        <div style="font-size: 14px; color: var(--text-muted); margin-top: 4px;">
-          Objetivo analizado: <strong style="color: var(--accent-blue);">{safe_target}</strong>
-        </div>
-      </div>
-      <div style="text-align: right; font-size: 13px; color: var(--text-muted);">
-        📅 {safe_timestamp}<br>
-        ⏱️ Tiempo: {elapsed:.2f}s
-      </div>
-    </header>
-
-    <div class="kpi-container">
-      <div class="kpi-card">
-        <div class="kpi-title">Puertos Abiertos</div>
-        <div class="kpi-value">{total_ports_count}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-title">Hallazgos Críticos (Alto)</div>
-        <div class="kpi-value danger">{high_risks_count}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-title">Riesgo Moderado / Bajo</div>
-        <div class="kpi-value">{med_low_count}</div>
-      </div>
-    </div>
-
-    <h2 onclick="toggleSection('portsSection')">📊 Puertos Abiertos y Hallazgos <span>▼</span></h2>
-    <div id="portsSection" class="collapsible-content" style="max-height: 1000px;">
-      <div class="port-grid" style="margin-top: 15px;">
-        {port_cards_html}
-      </div>
-    </div>
-
-    {ai_section_html}
-
-    <footer>
-      ATOMUM Modular Core v2.0 &bull; Motor Activo: Groq Cloud Engine &bull; Auditoría Autónoma de Seguridad
-    </footer>
-  </div>
+<div class="container">
+<header>
+<div>
+<h1>🛡️ Reporte de Auditoría ATOMUM</h1>
+<div style="font-size: 14px; color: var(--text-muted); margin-top: 4px;">
+Objetivo analizado: <strong style="color: var(--accent-blue);">{safe_target}</strong>
+</div>
+</div>
+<div style="text-align: right; font-size: 13px; color: var(--text-muted);">
+📅 {safe_timestamp}<br>
+⏱️ Tiempo: {elapsed:.2f}s
+</div>
+</header>
+<div class="kpi-container">
+<div class="kpi-card">
+<div class="kpi-title">Puertos Abiertos</div>
+<div class="kpi-value">{total_ports_count}</div>
+</div>
+<div class="kpi-card">
+<div class="kpi-title">Hallazgos Críticos (Alto)</div>
+<div class="kpi-value danger">{high_risks_count}</div>
+</div>
+<div class="kpi-card">
+<div class="kpi-title">Riesgo Moderado / Bajo</div>
+<div class="kpi-value">{med_low_count}</div>
+</div>
+</div>
+<h2 onclick="toggleSection('portsSection')">📊 Puertos Abiertos y Hallazgos <span>▼</span></h2>
+<div id="portsSection" class="collapsible-content" style="max-height: 1000px;">
+<div class="port-grid" style="margin-top: 15px;">
+{port_cards_html}
+</div>
+</div>
+{ai_section_html}
+<footer>
+ATOMUM Modular Core v2.0 &bull; Motor Activo: Gemini AI Engine &bull; Auditoría Autónoma de Seguridad
+</footer>
+</div>
 </body>
 </html>"""
 
 
 def render_port_scanner_tab() -> None:
-    st.subheader("🛡️ Escáner de Puertos, Banners & Auditoría de Vulnerabilidades")
+    st.subheader(
+        "🛡️ Escáner de Puertos, Banners & Auditoría de Vulnerabilidades"
+    )
     st.markdown(
         "Auditoría asíncrona TCP con resolución previa de DNS, banner grabbing en doble pasada, "
         "clasificación de riesgo, análisis ejecutivo asistido por IA y exportación multiformato."
@@ -518,7 +487,9 @@ def render_port_scanner_tab() -> None:
     if submitted:
         raw_target = target_input.strip()
         if not raw_target:
-            st.error("❌ Debes especificar un objetivo válido (IP o Dominio).")
+            st.error(
+                "❌ Debes especificar un objetivo válido (IP o Dominio)."
+            )
             return
 
         is_valid, resolved_or_error = validate_target(raw_target)
@@ -526,7 +497,9 @@ def render_port_scanner_tab() -> None:
             st.error(f"❌ Objetivo bloqueado por seguridad: {resolved_or_error}")
             return
 
-        with st.spinner("🌐 Resolviendo registros DNS y metadatos del objetivo..."):
+        with st.spinner(
+            "🌐 Resolviendo registros DNS y metadatos del objetivo..."
+        ):
             dns_info: Dict[str, Any] = {}
             try:
                 ip_info = socket.gethostbyname_ex(raw_target)
@@ -539,11 +512,19 @@ def render_port_scanner_tab() -> None:
         st.markdown("### 🌐 Reconocimiento Preliminar de Red (DNS)")
         col_dns1, col_dns2 = st.columns(2)
         with col_dns1:
-            st.info(f"**Objetivo Ingresado:** `{raw_target}`\n\n**IP Principal Resuelta:** `{resolved_or_error}`")
+            st.info(
+                f"**Objetivo Ingresado:** `{raw_target}`\n\n**IP Principal Resuelta:** `{resolved_or_error}`"
+            )
         with col_dns2:
-            aliases_str = ", ".join(dns_info.get("Aliases", [])) or "Ninguno"
-            ips_str = ", ".join(dns_info.get("IPs Asociadas", [resolved_or_error]))
-            st.markdown(f"**Aliases / CNAME:** `{aliases_str}`\n\n**Todas las IPs:** `{ips_str}`")
+            aliases_str = (
+                ", ".join(dns_info.get("Aliases", [])) or "Ninguno"
+            )
+            ips_str = ", ".join(
+                dns_info.get("IPs Asociadas", [resolved_or_error])
+            )
+            st.markdown(
+                f"**Aliases / CNAME:** `{aliases_str}`\n\n**Todas las IPs:** `{ips_str}`"
+            )
 
         if "Full Scan" in scan_profile:
             ports_list = list(range(1, 65536))
@@ -571,23 +552,34 @@ def render_port_scanner_tab() -> None:
                 return
 
         total_ports = len(ports_list)
-        st.info(f"Puertos totales configurados para auditar en `{resolved_or_error}`: **{total_ports}**")
-
+        st.info(
+            f"Puertos totales configurados para auditar en `{resolved_or_error}`: **{total_ports}**"
+        )
         progress_bar = st.progress(0)
         status_text = st.empty()
+
         open_ports_data: List[Dict[str, Any]] = []
         scanned_count = 0
 
         def update_progress() -> None:
             nonlocal scanned_count
             scanned_count += 1
-            if scanned_count % max(1, total_ports // 100) == 0 or scanned_count == total_ports:
-                progress_bar.progress(min(scanned_count / total_ports, 1.0))
-                status_text.text(f"Progreso: {scanned_count}/{total_ports} puertos evaluados...")
+            if (
+                scanned_count % max(1, total_ports // 100) == 0
+                or scanned_count == total_ports
+            ):
+                progress_bar.progress(
+                    min(scanned_count / total_ports, 1.0)
+                )
+                status_text.text(
+                    f"Progreso: {scanned_count}/{total_ports} puertos evaluados..."
+                )
 
         def handle_open(result: BannerResult) -> None:
             _host, port, _is_open, banner, service, os_guess, vulns = result
-            vulns_str = vulns if isinstance(vulns, str) else ", ".join(vulns)
+            vulns_str = (
+                vulns if isinstance(vulns, str) else ", ".join(vulns)
+            )
             risk = _classify_risk(port, vulns_str)
             open_ports_data.append(
                 {
@@ -613,40 +605,57 @@ def render_port_scanner_tab() -> None:
         )
 
         start_time = datetime.now()
-        with st.spinner("🔍 Ejecutando escaneo asíncrono y banner grabbing..."):
+        with st.spinner(
+            "🔍 Ejecutando escaneo asíncrono y banner grabbing..."
+        ):
             try:
                 new_loop = asyncio.new_event_loop()
                 try:
-                    new_loop.run_until_complete(scanner.scan_ports(resolved_or_error, ports_list))
+                    new_loop.run_until_complete(
+                        scanner.scan_ports(resolved_or_error, ports_list)
+                    )
                 finally:
                     new_loop.close()
             except Exception as ex:
-                st.error(f"❌ Error crítico durante la ejecución del escáner: {ex}")
+                st.error(
+                    f"❌ Error crítico durante la ejecución del escáner: {ex}"
+                )
                 return
 
         elapsed = (datetime.now() - start_time).total_seconds()
-        st.session_state["scanner_last_results"] = sorted(open_ports_data, key=lambda x: x["Puerto"])
+        st.session_state["scanner_last_results"] = sorted(
+            open_ports_data, key=lambda x: x["Puerto"]
+        )
         st.session_state["scanner_last_target"] = raw_target
         st.session_state["scanner_last_elapsed"] = elapsed
         if "scanner_last_ai_report" in st.session_state:
             del st.session_state["scanner_last_ai_report"]
 
     if "scanner_last_results" in st.session_state:
-        results: List[Dict[str, Any]] = st.session_state["scanner_last_results"]
+        results: List[Dict[str, Any]] = st.session_state[
+            "scanner_last_results"
+        ]
         last_target: str = st.session_state.get("scanner_last_target", "")
         elapsed: float = st.session_state.get("scanner_last_elapsed", 0.0)
         safe_target_file = _safe_filename_part(last_target)
 
-        st.success(f"✅ Auditoría sobre `{last_target}` completada en {elapsed:.2f} segundos.")
+        st.success(
+            f"✅ Auditoría sobre `{last_target}` completada en {elapsed:.2f} segundos."
+        )
 
         if results:
             df = pd.DataFrame(results)
             st.markdown("### 📊 Puertos Abiertos y Hallazgos")
             st.dataframe(df, use_container_width=True)
 
-            ai_report_content: str = st.session_state.get("scanner_last_ai_report", "")
-            if st.button("📝 Generar Informe Ejecutivo con IA (Groq)"):
-                with st.spinner("🤖 Analizando superficie de ataque y redactando informe técnico detallado..."):
+            ai_report_content: str = st.session_state.get(
+                "scanner_last_ai_report", ""
+            )
+
+            if st.button("📝 Generar Informe Ejecutivo con IA (Gemini)"):
+                with st.spinner(
+                    "🤖 Analizando superficie de ataque y redactando informe técnico detallado..."
+                ):
                     prompt_ai = (
                         f"Actúa como un Arquitecto Senior de Ciberseguridad y Pentester. Analiza en profundidad los siguientes "
                         f"puertos abiertos y banners detectados en el objetivo {last_target}:\n"
@@ -661,18 +670,26 @@ def render_port_scanner_tab() -> None:
                         "   - 4. Estrategia de Detección y Monitoreo (qué logs revisar, reglas de alerta o indicadores de compromiso).\n"
                         "   - 5. Hoja de Ruta y Plan de Acción Priorizado (corto, mediano y largo plazo con responsables sugeridos)."
                     )
-                    ai_report_content = call_groq_api(prompt_ai)
-                    st.session_state["scanner_last_ai_report"] = ai_report_content
+                    ai_report_content = call_gemini_api(prompt_ai)
+                    st.session_state[
+                        "scanner_last_ai_report"
+                    ] = ai_report_content
 
             if ai_report_content:
-                st.markdown("### 📋 Informe de Seguridad (Groq AI)")
+                st.markdown("### 📋 Informe de Seguridad (Gemini AI)")
                 st.markdown(ai_report_content)
 
             st.markdown("---")
             st.markdown("### 📥 Exportar Resultados de Auditoría")
             export_format = st.selectbox(
                 "Selecciona el formato de exportación",
-                options=["CSV", "JSON", "Word (.docx)", "PDF", "HTML Interactivo (.html)"],
+                options=[
+                    "CSV",
+                    "JSON",
+                    "Word (.docx)",
+                    "PDF",
+                    "HTML Interactivo (.html)",
+                ],
                 index=0,
             )
 
@@ -703,7 +720,9 @@ def render_port_scanner_tab() -> None:
                 )
             elif export_format == "Word (.docx)":
                 try:
-                    docx_bytes = _build_docx_bytes(last_target, elapsed, results, ai_report_content)
+                    docx_bytes = _build_docx_bytes(
+                        last_target, elapsed, results, ai_report_content
+                    )
                     st.download_button(
                         label="⬇️ Descargar Reporte en Word (.docx)",
                         data=docx_bytes,
@@ -711,10 +730,14 @@ def render_port_scanner_tab() -> None:
                         mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     )
                 except ImportError:
-                    st.warning("⚠️ La librería `python-docx` no está disponible en el entorno.")
+                    st.warning(
+                        "⚠️ La librería `python-docx` no está disponible en el entorno."
+                    )
             elif export_format == "PDF":
                 try:
-                    pdf_bytes = _build_pdf_bytes(last_target, elapsed, results, ai_report_content)
+                    pdf_bytes = _build_pdf_bytes(
+                        last_target, elapsed, results, ai_report_content
+                    )
                     st.download_button(
                         label="⬇️ Descargar Reporte en PDF",
                         data=pdf_bytes,
@@ -722,10 +745,14 @@ def render_port_scanner_tab() -> None:
                         mime="application/pdf",
                     )
                 except ImportError:
-                    st.warning("⚠️ La librería `fpdf2` no está disponible en el entorno.")
+                    st.warning(
+                        "⚠️ La librería `fpdf2` no está disponible en el entorno."
+                    )
             elif export_format == "HTML Interactivo (.html)":
                 try:
-                    html_content = _build_html_report(last_target, elapsed, results, ai_report_content)
+                    html_content = _build_html_report(
+                        last_target, elapsed, results, ai_report_content
+                    )
                     st.download_button(
                         label="⬇️ Descargar Reporte HTML Corporativo Avanzado (.html)",
                         data=html_content.encode("utf-8"),
@@ -733,6 +760,11 @@ def render_port_scanner_tab() -> None:
                         mime="text/html",
                     )
                 except Exception as e:
-                    st.error(f"⚠️ Error generando el reporte HTML corporativo: {e}")
+                    st.error(
+                        f"⚠️ Error generando el reporte HTML corporativo: {e}"
+                    )
+
         else:
-            st.info("🛡️ No se detectaron puertos abiertos en el rango seleccionado para este objetivo.")
+            st.info(
+                "🛡️ No se detectaron puertos abiertos en el rango seleccionado para este objetivo."
+            )
