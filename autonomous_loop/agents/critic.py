@@ -210,7 +210,7 @@ def _llm_critique(
     context: dict[str, Any],
 ) -> CriticReport | None:
     """Usa Groq para generar la evaluación crítica si hay API key configurada."""
-    api_key = os.getenv("GROQ_API_KEY")
+    api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         return None
 
