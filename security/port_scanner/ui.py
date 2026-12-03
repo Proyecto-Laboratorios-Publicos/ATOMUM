@@ -27,7 +27,7 @@ except ImportError:
     def call_gemini_api(prompt: str) -> str:
         api_key = os.getenv("GEMINI_API_KEY", "")
         if not api_key:
-            return "⚠️ `GROQ_API_KEY` no configurada. No se puede generar el informe con IA."
+            return "⚠️ `GEMINI_API_KEY` no configurada. No se puede generar el informe con IA."
         try:
             from groq import Groq
             from config.settings import settings
