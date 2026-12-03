@@ -8,7 +8,7 @@ services:
     ports:
       - "8001:8001"
     environment:
-      - GROQ_API_KEY=${GROQ_API_KEY}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
       - ATOMUM_MODEL_NAME=${ATOMUM_MODEL_NAME:-openai/gpt-oss-120b}
     restart: unless-stopped
     healthcheck:
