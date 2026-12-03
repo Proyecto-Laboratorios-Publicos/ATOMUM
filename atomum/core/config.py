@@ -8,7 +8,7 @@ class AtomumConfig:
     environment: str = os.getenv("ATOMUM_ENV", "production")
 
     # Configuraciones de Bases de Datos
-    database_url: str = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/atomum_db")
+    database_url: str = os.getenv("DATABASE_URL", "POSTGRES_DATABASE_URL")
 
     # Configuración para Upstash Redis REST
     upstash_redis_rest_url: str = os.getenv("UPSTASH_REDIS_REST_URL", "")
