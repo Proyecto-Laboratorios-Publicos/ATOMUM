@@ -216,7 +216,7 @@ tab_ops, tab_self_improve, tab_scanner = st.tabs(
 # PESTAÑA 1: Consola Cognitiva en Tiempo Real
 # -----------------------------------------------------------------
 with tab_ops:
-    with st.command_form"):
+    with st.("command_form"):
         user_input = st.text_input(
             "Ingresá tu instrucción o comando técnico:",
             placeholder="Ej: genera un esquema en Python...",
