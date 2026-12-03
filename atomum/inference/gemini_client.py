@@ -17,7 +17,7 @@ class GeminiInferenceClient:
         full_content = f"{prompt}\n\nDatos del payload:\n{str(payload)}"
         
         try:
-            response = await self.client.models.generate_content_async(
+            response = await self.self.client.aio.models.generate_content(
                 model='gemini-2.5-flash',
                 contents=full_content,
                 config=types.GenerateContentConfig(
