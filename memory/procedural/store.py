@@ -5,7 +5,7 @@ import httpx
 import psycopg2
 from psycopg2.extras import Json
 from memory.procedural.playbook import Playbook, PlaybookStep
-from core.settings import settings 
+from config.settings import settings 
 
 logger = logging.getLogger(__name__)
 
