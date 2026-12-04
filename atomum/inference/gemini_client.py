@@ -1,7 +1,5 @@
 import json
-import os
 from typing import Any, Dict, List, Optional
-
 from google import genai
 from google.genai import types
 from config.settings import settings
@@ -13,7 +11,7 @@ class GeminiInferenceClient:
         api_key: Optional[str] = None,
         model: str = settings.MODEL_NAME
     ) -> None:
-        self.api_key = api_key or os.getenv("GEMINI_API_KEY")
+        self.api_key = api_key or settings.GEMINI_API_KEY
         if not self.api_key:
             raise ValueError("La API key para Gemini no ha sido configurada.")
         self.model = model
