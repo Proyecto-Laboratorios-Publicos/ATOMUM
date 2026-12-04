@@ -30,8 +30,7 @@ class InferenceService(InferenceEngine):
         """Orquesta y valida la ejecución de la inferencia a través del motor configurado.
         Fuerza globalmente el uso del modelo activo para evitar llamadas a modelos deprecados.
         """
-        from atomum.core.config import settings
-
+        
         active_model = settings.MODEL_NAME
 
         if not payload:
