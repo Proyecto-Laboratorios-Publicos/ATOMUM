@@ -1,6 +1,5 @@
 from __future__ import annotations
 import json
-import os
 from typing import Any, Dict, List, Literal, Optional
 from atomum.core.config import settings
 from pydantic import BaseModel, Field
@@ -47,7 +46,7 @@ def _fallback_final_report(directive: str, target: Optional[str], reports: Dict[
 
 def _llm_final_report(directive: str, target: Optional[str], reports: Dict[str, Any]) -> Optional[FinalReport]:
     """Usa Gemini para redactar el informe final consolidado si hay API key configurada."""
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = settings.GEMINI_API_KEY
     if not api_key:
         return None
     try:
