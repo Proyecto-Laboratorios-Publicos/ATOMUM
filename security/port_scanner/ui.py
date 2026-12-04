@@ -32,7 +32,7 @@ def call_gemini_api(prompt: str) -> str:
         client = genai.Client(api_key=api_key)
         
         response = client.models.generate_content(
-            model=getattr(settings, "MODEL_NAME", "gemini-2.5-flash"),
+            model=getattr(settings, "MODEL_NAME"),
             contents=prompt,
         )
         return response.text
