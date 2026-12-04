@@ -2,6 +2,7 @@ import logging
 from typing import Any, Dict
 from atomum.interfaces.inference import InferenceEngine
 from atomum.inference.gemini_client import GeminiInferenceClient
+from config.settings import settings
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +19,7 @@ class InferenceService(InferenceEngine):
     """
 
     def __init__(self, client: InferenceEngine | None = None) -> None:
-        self.client = client or GeminiInferenceClient()
+        self.client = client or GeminiInferenceClient(settings.GEMINI_API_KEY)
 
     async def run(self, model_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Orquesta y valida la ejecución de la inferencia a través del motor configurado.
