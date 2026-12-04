@@ -31,6 +31,12 @@ def main():
     try:
         memory = ContextManager()
         engine = AtomumEngine()
+        
+        # Centralizar inicialización de base de datos
+        from memory.procedural.store import ProceduralMemoryStore
+        proc_store = ProceduralMemoryStore()
+        proc_store._init_db()
+        
         memory.log_event("SYSTEM_BOOT", "Atomum iniciado correctamente desde el punto de entrada principal.")
         print("✅ [Sistema] Todos los subsistemas y guardarraíses operativos.")
     except Exception as e:
