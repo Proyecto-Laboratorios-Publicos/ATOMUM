@@ -50,7 +50,7 @@ jobs:
       - name: Run unit and integration tests
         env:
           GEMINI_API_KEY: "test_stub_key"
-          DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/atomum_db"
+          DATABASE_URL: ${{ secrets.POSTGRES_DATABASE_URL }}
           REDIS_HOST: "localhost"
           REDIS_PORT: "6379"
           UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
