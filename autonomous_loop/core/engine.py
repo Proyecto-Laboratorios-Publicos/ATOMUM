@@ -6,7 +6,7 @@ CognitiveEngine: Envía el objetivo y el contexto al modelo cognitivo de Gemini 
 from typing import Any
 from google import genai
 from google.genai import types
-from atomum.core.config import settings
+from config.settings import settings
 
 class InvalidDiffError(ValueError):
     """Se lanza cuando la respuesta del modelo no contiene un diff válido."""
