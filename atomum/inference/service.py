@@ -19,7 +19,7 @@ class InferenceService(InferenceEngine):
     """
 
     def __init__(self, client: InferenceEngine | None = None) -> None:
-        self.client = client or GeminiInferenceClient(settings.GEMINI_API_KEY)
+        self.client = client or GeminiInferenceClient(settings.GEMINI_API_KEY.get_secret_value())
 
     async def run(self, model_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Orquesta y valida la ejecución de la inferencia a través del motor configurado.
