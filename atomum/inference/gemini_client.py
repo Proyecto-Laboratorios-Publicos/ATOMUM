@@ -4,13 +4,14 @@ from typing import Any, Dict, List, Optional
 
 from google import genai
 from google.genai import types
+from config.settings import settings
 
 
 class GeminiInferenceClient:
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model: str = "gemini-3.5-flash-lite",
+        model: str = settings.MODEL_NAME
     ) -> None:
         self.api_key = api_key or os.getenv("GEMINI_API_KEY")
         if not self.api_key:
