@@ -1,10 +1,10 @@
 import os
 from dataclasses import dataclass
+from settings import settings
 
 @dataclass
 class AtomumConfig:
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
-    MODEL_NAME: str = os.getenv("ATOMUM_MODEL_NAME", "gemini-2.5-flash")
     environment: str = os.getenv("ATOMUM_ENV", "production")
 
     # Configuraciones de Bases de Datos
