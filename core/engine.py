@@ -271,7 +271,7 @@ def process_security_report(report: Dict[str, Any]) -> List[Dict[str, Any]]:
     alerts = [f for f in flat_findings if f.get("severity") in ALERT_SEVERITIES]
 
     # Integración opcional con Gemini (cognitivo)
-    gemini_key = os.getenv("GEMINI_API_KEY")
+    gemini_key = settings.GEMINI_API_KEY
     if gemini_key and alerts:
         try:
             client = genai.Client(api_key=gemini_key)
