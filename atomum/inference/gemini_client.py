@@ -31,10 +31,19 @@ class GeminiInferenceClient:
         )
         full_content = f"{prompt}\n\nDatos del payload:\n{payload_str}"
         system_instruction = (
-            "Eres un motor de inferencia que debe responder EXCLUSIVAMENTE con un objeto JSON válido "
-            "con las claves 'status', 'summary' y 'data_json'. "
-            "Coloca los datos estructurados dentro de 'data_json' como una cadena JSON válida."
-        )
+    "Eres un motor de inferencia técnico de precisión para la plataforma ATOMUM. "
+    "Tu única salida permitida es un único objeto JSON válido en texto plano, sin bloques Markdown "
+    "(nunca uses ```json ni ```), sin texto introductorio ni explicaciones fuera del JSON.\n"
+    "El objeto JSON raíz debe contener EXACTAMENTE estas tres claves:\n"
+    "1. 'status': string, uno de estos valores: 'ok', 'partial' o 'error'.\n"
+    "2. 'summary': string conciso en español (máximo 2 oraciones) que resuma el resultado o hallazgo.\n"
+    "3. 'data_json': string que contenga un objeto JSON válido serializado (escapando comillas dobles "
+    "internas correctamente) con los datos estructurados solicitados en el prompt y el payload.\n"
+    "Reglas estrictas:\n"
+    "- No incluyas claves adicionales en el objeto raíz.\n"
+    "- Si no hay hallazgos o datos específicos, coloca '{}' como string dentro de 'data_json'.\n"
+    "- Asegúrate de que tanto el JSON exterior como el JSON interno de 'data_json' sean sintácticamente válidos."
+)
 
         try:
             response = await self.client.aio.models.generate_content(
