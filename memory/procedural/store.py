@@ -20,7 +20,6 @@ class ProceduralMemoryStore:
         
         # Configuración de PostgreSQL
         self.db_url = settings.POSTGRES_DATABASE_URL
-        self._init_db()
 
     def _get_db_connection(self) -> Any:
         return psycopg2.connect(self.db_url)
@@ -75,26 +74,29 @@ class ProceduralMemoryStore:
         await self._redis_call("SET", redis_key, playbook.model_dump_json())
         
         # 2. Guardar en PostgreSQL (Largo Plazo)
+        self._init_db()
         conn = self._get_db_connection()
         cur = conn.cursor()
         try:
             cur.execute("""
                 INSERT INTO playbooks (playbook_id, title, description, category, steps, tags, created_at)
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (playbook_id) DO UPDATE 
-                SET title = EXCLUDED.title, 
-                    description = EXCLUDED.description, 
-                    steps = EXCLUDED.steps, 
+                ON CONFLICT (playbook_id) DO UPDATE SET
+                    title = EXCLUDED.title,
+                    description = EXCLUDED.description,
+                    steps = EXCLUDED.steps,
                     tags = EXCLUDED.tags;
-            """, (
-                playbook.playbook_id,
-                playbook.title,
-                playbook.description,
-                playbook.category,
-                Json([step.model_dump() for step in playbook.steps]),
-                Json(playbook.tags),
-                playbook.created_at
-            ))
+                """,
+                (
+                    playbook.playbook_id,
+                    playbook.title,
+                    playbook.description,
+                    playbook.category,
+                    Json([step.model_dump() for step in playbook.steps]),
+                    Json(playbook.tags),
+                    playbook.created_at
+                )
+            )
             conn.commit()
         except Exception as e:
             conn.rollback()
@@ -108,43 +110,41 @@ class ProceduralMemoryStore:
         # 1. Intentar obtener de Redis
         redis_key = f"playbook:{playbook_id}"
         cached_data = await self._redis_call("GET", redis_key)
-        
         if cached_data:
             try:
                 return Playbook.model_validate_json(cached_data)
             except Exception as e:
-                logger.error(f"Error al parsear playbook desde caché: {e}")
-        
-        # 2. Si no está en caché o falla, buscar en PostgreSQL
+                logger.error(f"Error al deserializar playbook desde caché: {e}")
+
+        # 2. Si no está en Redis, buscar en PostgreSQL
+        self._init_db()
         conn = self._get_db_connection()
         cur = conn.cursor()
         try:
-            cur.execute("""
-                SELECT playbook_id, title, description, category, steps, tags, created_at 
-                FROM playbooks 
+            cur.execute(
+                """
+                SELECT playbook_id, title, description, category, steps, tags, created_at
+                FROM playbooks
                 WHERE playbook_id = %s;
-            """, (playbook_id,))
-            
+                """,
+                (playbook_id,)
+            )
             row = cur.fetchone()
-            if row:
-                playbook = Playbook(
-                    playbook_id=row[0],
-                    title=row[1],
-                    description=row[2],
-                    category=row[3],
-                    steps=[PlaybookStep(**step) for step in row[4]],
-                    tags=row[5],
-                    created_at=row[6]
-                )
-                
-                # Sincronizar de nuevo en caché si se encontró en BD
-                await self._redis_call("SET", redis_key, playbook.model_dump_json())
-                
-                return playbook
-            return None
+            if not row:
+                return None
+            
+            return Playbook(
+                playbook_id=row[0],
+                title=row[1],
+                description=row[2],
+                category=row[3],
+                steps=row[4],
+                tags=row[5],
+                created_at=row[6]
+            )
         except Exception as e:
-            logger.error(f"Error al recuperar playbook desde BD: {e}")
-            return None
+            logger.error(f"Error al recuperar playbook desde PostgreSQL: {e}")
+            raise e
         finally:
             cur.close()
             conn.close()
