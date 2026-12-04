@@ -50,11 +50,11 @@ jobs:
       - name: Run unit and integration tests
         env:
           GEMINI_API_KEY: "test_stub_key"
-          DATABASE_URL: ${{ secrets.POSTGRES_DATABASE_URL }}
+          POSTGRES_DATABASE_URL: ${{secrets.POSTGRES_DATABASE_URL}}
           REDIS_HOST: "localhost"
           REDIS_PORT: "6379"
-          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
-          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          UPSTASH_REDIS_REST_URL: ${{secrets.UPSTASH_REDIS_REST_URL}}
+          UPSTASH_REDIS_REST_TOKEN: ${{secrets.UPSTASH_REDIS_REST_TOKEN}}
         run: |
           pytest tests/unit tests/integration -v
   docker-build:
