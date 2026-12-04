@@ -26,7 +26,9 @@ def sync_runtime_secrets() -> None:
                 val = ""
         if val:
             os.environ[secret_key] = val
-            
+
+sync_runtime_secrets()
+
 from config.settings import settings
 
 # Importación robusta del escáner de puertos con manejo de excepciones detallado
@@ -146,7 +148,6 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 inject_css(CYBERPUNK_CSS)
-sync_runtime_secrets()
 
 def load_atomum_modular_core():
     context_svc = ContextService()
