@@ -1,6 +1,5 @@
 from __future__ import annotations
 import json
-import os
 from typing import Any, Dict, List, Literal, Optional
 from atomum.core.config import settings
 from pydantic import BaseModel, Field, field_validator
@@ -79,7 +78,7 @@ def _fallback_coding_plan(directive: str, target: Optional[str], tasks: List[Pla
 
 def _llm_coding_plan(directive: str, target: Optional[str], tasks: List[PlannerTask], prior_context: Dict[str, Any]) -> Optional[CodingAgentReport]:
     """Usa Gemini para proponer cambios de código estructurados si hay API key."""
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = settings.GEMINI_API_KEY
     if not api_key:
         return None
     try:
