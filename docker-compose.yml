@@ -9,7 +9,7 @@ services:
       - "8001:8001"
     environment:
       - GEMINI_API_KEY=${GEMINI_API_KEY}
-      - ATOMUM_MODEL_NAME
+      - ATOMUM_MODEL_NAME=${MODEL_NAME}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
