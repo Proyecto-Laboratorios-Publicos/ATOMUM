@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 import psycopg2
 from config.settings import settings
+
 logger = logging.getLogger(__name__)
 
 class ContextManager:
