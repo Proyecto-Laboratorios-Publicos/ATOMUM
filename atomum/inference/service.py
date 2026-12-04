@@ -13,6 +13,7 @@ if not logger.handlers:
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
 
+
 class InferenceService(InferenceEngine):
     """Servicio de inferencia que delega la ejecución al cliente subyacente.
     Se ha ampliado el manejo de excepciones para capturar fallos de red, límites de cuota y cualquier otro error inesperado.
@@ -25,12 +26,11 @@ class InferenceService(InferenceEngine):
             self.client = GeminiInferenceClient(settings.GEMINI_API_KEY.get_secret_value())
         else:
             self.client = None
-        
+
     async def run(self, model_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Orquesta y valida la ejecución de la inferencia a través del motor configurado.
         Fuerza globalmente el uso del modelo activo para evitar llamadas a modelos deprecados.
         """
-        
         active_model = settings.MODEL_NAME
 
         if not payload:
@@ -44,14 +44,18 @@ class InferenceService(InferenceEngine):
             logger.error(error_msg)
             return {"status": "error", "error_message": error_msg}
 
+        if not self.client:
+            error_msg = "El cliente de inferencia no está configurado (falta API Key de Gemini)."
+            logger.error(error_msg)
+            return {"status": "error", "error_message": error_msg}
+
         try:
             result = await self.client.run(active_model, payload)
-
+            
             # Validación adaptativa: garantiza que el resultado sea siempre un diccionario
             if not isinstance(result, dict):
                 logger.warning("La respuesta del motor LLM no es un diccionario. Adaptando estructura...")
                 result = {"adapted_response": result, "status": "success_adapted"}
-
             return result
 
         except ConnectionError as exc:
