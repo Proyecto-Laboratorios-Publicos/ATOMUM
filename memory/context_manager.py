@@ -1,21 +1,20 @@
 from datetime import datetime, timezone
 import json
 import logging
-import os
 from typing import Any, Dict, List, Optional
 import httpx
 import psycopg2
-
+from config.settings import settings
 logger = logging.getLogger(__name__)
 
 class ContextManager:
     def __init__(self) -> None:
         # Configuración para Upstash Redis vía REST
-        self.redis_url = os.getenv("UPSTASH_REDIS_REST_URL")
-        self.redis_token = os.getenv("UPSTASH_REDIS_REST_TOKEN")
+        self.redis_url = settings.UPSTASH_REDIS_REST_URL
+        self.redis_token = settings.UPSTASH_REDIS_REST_TOKEN
         
         # Configuración de PostgreSQL
-        self.db_url = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/atomum_db")
+        self.db_url = settings.POSTGRES_DATABASE_URL
         self._init_db()
 
     def _get_db_connection(self) -> Any:
