@@ -4,7 +4,7 @@ from typing import Any, Dict, List, TypedDict
 
 from atomum.interfaces.planning import Planner
 from atomum.interfaces.inference import InferenceEngine
-from cofing.settings import settings
+from config.settings import settings
 
 class Step(TypedDict, total=False):
     """Representa un paso individual del plan generado."""
