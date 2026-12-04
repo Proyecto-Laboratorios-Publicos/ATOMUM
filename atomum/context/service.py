@@ -3,7 +3,7 @@ import logging
 from typing import Any, Dict, List, Optional
 import httpx
 from atomum.interfaces.context import ContextStore
-from atomum.config.settings import settings 
+from config.settings import settings 
 
 logger = logging.getLogger(__name__)
 
