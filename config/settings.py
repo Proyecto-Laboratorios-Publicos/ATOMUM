@@ -40,6 +40,15 @@ class Settings(BaseSettings):
         case_sensitive=True,
         extra="ignore"
     )
+    ENV: str = Field(
+        default="development", 
+        description="Entorno de ejecución del sistema"
+    )
+    
+    GH_TOKEN: Optional[SecretStr] = Field(
+        default=None, 
+        description="Token de autenticación para GitHub"
+    )
 
     @field_validator("GEMINI_API_KEY", mode="before")
     @classmethod
