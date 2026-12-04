@@ -151,7 +151,7 @@ sync_runtime_secrets()
 @st.cache_resource
 def load_atomum_modular_core():
     context_svc = ContextService()
-    api_key = os.getenv("GEMINI_API_KEY", "")
+    api_key = settings.GEMINI_API_KEY
     if api_key and api_key != "test_stub_key":
         inference_engine = InferenceService()
         mode = "Gemini Cloud Engine"
@@ -167,7 +167,7 @@ inference, context_store, planner, auto_runner, active_mode = load_atomum_modula
 async def execute_modular_pipeline(instruction: str) -> str:
     await context_store.set("last_instruction", {"prompt": instruction})
     plan = await planner.create_plan(instruction, {"source": "streamlit_ui"})
-    model_id = os.getenv("ATOMUM_LLM_MODEL", settings.MODEL_NAME)
+    model_id = settings.MODEL_NAME)
     
     result = await inference.run(
         model_id=model_id,
@@ -314,10 +314,10 @@ with tab_self_improve:
 
     if pr_guard_ui_available and render_protected_pr_section is not None:
         pr_client = None
-        if GitHubPRClient is not None and os.getenv("GH_TOKEN"):
+        if GitHubPRClient is not None and settings.GH_TOKEN:
             pr_client = GitHubPRClient()
         else:
-            if not os.getenv("GH_TOKEN"):
+            if not settings.GH_TOKEN:
                 st.warning("⚠️ No se detectó `GH_TOKEN`: PR Guard operará en modo simulación (`_DryRunPullRequestClient`).")
             pr_client = _DryRunPullRequestClient()
         render_protected_pr_section(pr_client=pr_client)
