@@ -19,8 +19,13 @@ class InferenceService(InferenceEngine):
     """
 
     def __init__(self, client: InferenceEngine | None = None) -> None:
-        self.client = client or GeminiInferenceClient(settings.GEMINI_API_KEY.get_secret_value())
-
+        if client:
+            self.client = client
+        elif settings.GEMINI_API_KEY:
+            self.client = GeminiInferenceClient(settings.GEMINI_API_KEY.get_secret_value())
+        else:
+            self.client = None
+        
     async def run(self, model_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Orquesta y valida la ejecución de la inferencia a través del motor configurado.
         Fuerza globalmente el uso del modelo activo para evitar llamadas a modelos deprecados.
