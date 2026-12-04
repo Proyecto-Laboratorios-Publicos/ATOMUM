@@ -10,7 +10,7 @@ class Settings(BaseSettings):
         description="Clave de API oficial para el motor GEMINI",
     )
     MODEL_NAME: str = Field(
-        default="gemini-2.5-flash",
+        default="gemini-3.5-flash-lite",
         description="Modelo LLM predeterminado",
     )
     
