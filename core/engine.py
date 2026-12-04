@@ -285,7 +285,7 @@ def process_security_report(report: Dict[str, Any]) -> List[Dict[str, Any]]:
                 )
             
             # Blindaje absoluto del modelo en el análisis de seguridad
-            active_security_model = settings.ODEL_NAME
+            active_security_model = settings.MODEL_NAME
             
             response = client.models.generate_content(
                 model=active_security_model,
