@@ -151,7 +151,7 @@ inject_css(CYBERPUNK_CSS)
 
 def load_atomum_modular_core():
     context_svc = ContextService()
-    api_key = settings.GEMINI_API_KEY
+    api_key = settings.GEMINI_API_KEY.get_secret_value()
     if api_key and api_key != "test_stub_key":
         inference_engine = InferenceService()
         mode = "Gemini Cloud Engine"
