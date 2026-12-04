@@ -1,7 +1,7 @@
 from fastapi import FastAPI, APIRouter, HTTPException
 from typing import Any, Dict
 from atomum.inference.service import InferenceService
-from atomum.core.config import settings
+from config.settings import settings
 
 app = FastAPI(title="ATOMUM Inference Service")
 router = APIRouter()
