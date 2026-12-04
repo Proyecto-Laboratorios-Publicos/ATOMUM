@@ -1,17 +1,17 @@
 import json
 import logging
-import os
 from typing import Any, Dict, List, Optional
 import httpx
 from atomum.interfaces.context import ContextStore
+from atomum.config.settings import settings 
 
 logger = logging.getLogger(__name__)
 
 class ContextService(ContextStore):
     def __init__ (self) -> None:
         # Configuración para Upstash Redis vía REST
-        self.redis_url = os.getenv("UPSTASH_REDIS_REST_URL")
-        self.redis_token = os.getenv("UPSTASH_REDIS_REST_TOKEN")
+        self.redis_url = settings.UPSTASH_REDIS_REST_URL
+        self.redis_token = settings.UPSTASH_REDIS_REST_TOKEN
         self.namespace = "atomum:context"
 
     async def _redis_call(self, command: str, *args: Any) -> Optional[Any]:
