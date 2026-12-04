@@ -8,6 +8,7 @@ if current_dir not in sys.path:
 
 from core.engine import AtomumEngine
 from memory.context_manager import ContextManager
+from memory.procedural.store import ProceduralMemoryStore
 
 def verify_constitution():
     """Verifica la existencia y validez de la Constitución ética del organismo."""
@@ -33,7 +34,6 @@ def main():
         engine = AtomumEngine()
         
         # Centralizar inicialización de base de datos
-        from memory.procedural.store import ProceduralMemoryStore
         proc_store = ProceduralMemoryStore()
         proc_store._init_db()
         
