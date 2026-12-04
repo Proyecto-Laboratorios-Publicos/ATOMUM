@@ -70,7 +70,7 @@ def _fallback_threat_intel(directive: str, target: Optional[str]) -> ThreatIntel
 
 def _llm_threat_intel_enrichment(directive: str, target: Optional[str], tasks: List[PlannerTask]) -> Optional[ThreatIntelReport]:
     """Enriquece el relevamiento de Threat Intel usando Gemini si está disponible."""
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = settings.GEMINI_API_KEY
     if not api_key:
         return None
     try:
