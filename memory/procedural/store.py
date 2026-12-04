@@ -74,7 +74,6 @@ class ProceduralMemoryStore:
         await self._redis_call("SET", redis_key, playbook.model_dump_json())
         
         # 2. Guardar en PostgreSQL (Largo Plazo)
-        self._init_db()
         conn = self._get_db_connection()
         cur = conn.cursor()
         try:
@@ -117,7 +116,6 @@ class ProceduralMemoryStore:
                 logger.error(f"Error al deserializar playbook desde caché: {e}")
 
         # 2. Si no está en Redis, buscar en PostgreSQL
-        self._init_db()
         conn = self._get_db_connection()
         cur = conn.cursor()
         try:
