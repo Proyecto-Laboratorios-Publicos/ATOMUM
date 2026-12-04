@@ -1,6 +1,5 @@
 from __future__ import annotations
 import json
-import os
 from typing import Any, Dict, List, Literal, Optional
 from atomum.core.config import settings
 from pydantic import BaseModel, Field, field_validator
@@ -47,7 +46,7 @@ def _fallback_security_review(directive: str, target: Optional[str], prior_findi
 
 def _llm_security_review(directive: str, target: Optional[str], prior_findings: Dict[str, Any]) -> Optional[SecurityReviewReport]:
     """Usa Gemini para realizar la revisión de seguridad si hay API key configurada."""
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = settings.GEMINI_API_KEY
     if not api_key:
         return None
     try:
