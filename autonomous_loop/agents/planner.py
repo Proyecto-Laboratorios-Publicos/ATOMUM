@@ -7,7 +7,6 @@ Utiliza Gemini para generar los planes paso a paso o un fallback determinista.
 
 from __future__ import annotations
 import json
-import os
 from typing import Any, List, Literal, Optional
 from atomum.core.config import settings
 from langgraph.graph import END, START, StateGraph
@@ -117,7 +116,7 @@ def _fallback_plan(directive: str, target: Optional[str]) -> List[PlannerTask]:
 
 def _llm_plan(directive: str, target: Optional[str]) -> Optional[List[PlannerTask]]:
     """Intenta generar el plan usando Gemini si GEMINI_API_KEY está disponible."""
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = settings.GEMINI_API_KEY
     if not api_key:
         return None
     try:
