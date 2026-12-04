@@ -133,7 +133,7 @@ ATOMUM/
 **3. Configurar variables de entorno (o secrets en Streamlit):**
    ```env
    GEMINI_API_KEY=tu_clave_de_api_aqui
-   ATOMUM_LLM_MODEL=motor LLM
+   ATOMUM_LLM_MODEL=motor_LLM
    ```
 **4. Ejecutar la interfaz de control:**
    ```bash
