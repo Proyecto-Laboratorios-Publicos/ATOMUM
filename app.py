@@ -29,6 +29,28 @@ def sync_runtime_secrets() -> None:
 
 sync_runtime_secrets()
 
+def load_atomum_modular_core():
+    context_svc = ContextService()
+
+    # Validación segura para evitar el error si la clave es None
+    api_key = (
+        settings.GEMINI_API_KEY.get_secret_value()
+        if settings.GEMINI_API_KEY
+        else None
+    )
+
+    if api_key and api_key != "test_stub_key":
+        inference_engine = InferenceService()
+        mode = "Gemini Cloud Engine"
+    else:
+        inference_engine = InferenceService(client=StubInferenceClient())
+        mode = "Local Stub Engine"
+
+    planner = CognitivePlanner(inference_engine=inference_engine)
+    auto_runner = AutonomousRunner()
+
+    return inference_engine, context_svc, planner, auto_runner, mode
+
 from config.settings import settings
 
 # Importación robusta del escáner de puertos con manejo de excepciones detallado
@@ -148,28 +170,6 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 inject_css(CYBERPUNK_CSS)
-
-def load_atomum_modular_core():
-    context_svc = ContextService()
-
-    # Validación segura para evitar el error si la clave es None
-    api_key = (
-        settings.GEMINI_API_KEY.get_secret_value()
-        if settings.GEMINI_API_KEY
-        else None
-    )
-
-    if api_key and api_key != "test_stub_key":
-        inference_engine = InferenceService()
-        mode = "Gemini Cloud Engine"
-    else:
-        inference_engine = InferenceService(client=StubInferenceClient())
-        mode = "Local Stub Engine"
-
-    planner = CognitivePlanner(inference_engine=inference_engine)
-    auto_runner = AutonomousRunner()
-
-    return inference_engine, context_svc, planner, auto_runner, mode
 
 inference, context_store, planner, auto_runner, active_mode = load_atomum_modular_core()
 
