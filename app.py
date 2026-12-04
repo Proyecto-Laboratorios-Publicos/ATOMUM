@@ -148,8 +148,6 @@ st.set_page_config(
 inject_css(CYBERPUNK_CSS)
 sync_runtime_secrets()
 
-# Inicializar componentes modulares en caché de sesión
-@st.cache_resource
 def load_atomum_modular_core():
     context_svc = ContextService()
     api_key = settings.GEMINI_API_KEY
