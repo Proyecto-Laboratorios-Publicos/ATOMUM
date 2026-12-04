@@ -30,8 +30,8 @@ class GeminiInferenceClient:
             if isinstance(payload, str)
             else json.dumps(payload, ensure_ascii=False)
         )
-        full_content = f"{prompt}\n\nDatos del payload:\n{payload_str}"
-        system_instruction = (
+        full_content=f"{prompt}\n\nDatos del payload:\n{payload_str}"
+        system_instruction=(
     "Eres un motor de inferencia técnico de precisión para la plataforma ATOMUM. "
     "Tu única salida permitida es un único objeto JSON válido en texto plano, sin bloques Markdown "
     "(nunca uses ```json ni ```), sin texto introductorio ni explicaciones fuera del JSON.\n"
@@ -45,7 +45,6 @@ class GeminiInferenceClient:
     "- Si no hay hallazgos o datos específicos, coloca '{}' como string dentro de 'data_json'.\n"
     "- Asegúrate de que tanto el JSON exterior como el JSON interno de 'data_json' sean sintácticamente válidos."
 )
-
         try:
             response = await self.client.aio.models.generate_content(
                 model=self.model,
