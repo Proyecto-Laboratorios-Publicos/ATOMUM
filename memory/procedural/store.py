@@ -15,7 +15,7 @@ class ProceduralMemoryStore:
 
     def __init__(self) -> None:
         # Configuración para Upstash Redis vía REST
-        self.redis_url = settigs.UPSTASH_REDIS_REST_URL
+        self.redis_url = settings.UPSTASH_REDIS_REST_URL
         self.redis_token = settings.UPSTASH_REDIS_REST_TOKEN
         
         # Configuración de PostgreSQL
