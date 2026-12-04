@@ -34,7 +34,13 @@ class Settings(BaseSettings):
         default=None,
         description="Token de autenticación para Redis desde secretos de GitHub",
     )
-
+    
+    # Configuración de base de datos PostgreSQL
+    POSTGRES_DATABASE_URL: Optional[str] = Field(
+        default=None,
+        description="URL de conexión para la base de datos PostgreSQL",
+    )
+    
     model_config = SettingsConfigDict(
         env_prefix="ATOMUM_",
         case_sensitive=True,
