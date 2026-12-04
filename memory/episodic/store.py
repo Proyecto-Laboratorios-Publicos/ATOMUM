@@ -7,7 +7,7 @@ from uuid import UUID
 import httpx
 from datetime import datetime
 from memory.episodic.models import EpisodicEvent
-from core.settings import settings
+from config.settings import settings
 import logging
 
 logger = logging.getLogger(__name__)
