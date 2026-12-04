@@ -1,6 +1,5 @@
 from __future__ import annotations
 import json
-import os
 from typing import Any, Dict, List, Literal, Optional
 from atomum.core.config import settings
 from pydantic import BaseModel, Field, field_validator
@@ -76,7 +75,7 @@ def _fallback_actions(tasks: List[PlannerTask]) -> List[AtomicAction]:
 
 def _llm_decomposed_actions(directive: str, tasks: List[PlannerTask], target: Optional[str], prior_context: Dict[str, Any]) -> Optional[TaskDecomposerReport]:
     """Usa Gemini para descomponer tareas en acciones atómicas si hay API key."""
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = settings.GEMINI_API_KEY
     if not api_key:
         return None
     try:
