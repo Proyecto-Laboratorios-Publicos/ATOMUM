@@ -1,6 +1,6 @@
 import os
 from dataclasses import dataclass
-from settings import settings
+from config.settings import settings
 
 @dataclass
 class AtomumConfig:
