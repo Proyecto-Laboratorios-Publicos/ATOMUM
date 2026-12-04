@@ -1,6 +1,5 @@
 from __future__ import annotations
 import json
-import os
 import psycopg2
 from psycopg2.extras import Json
 from typing import Any, Dict, List, Optional
@@ -8,6 +7,7 @@ from uuid import UUID
 import httpx
 from datetime import datetime
 from memory.episodic.models import EpisodicEvent
+from core.settings import settings
 import logging
 
 logger = logging.getLogger(__name__)
@@ -17,12 +17,12 @@ class EpisodicMemoryStore:
     
     def __init__(self, namespace: str = "episodic_memory") -> None:
         # Configuración para Upstash Redis vía REST
-        self.redis_url = os.getenv("UPSTASH_REDIS_REST_URL")
-        self.redis_token = os.getenv("UPSTASH_REDIS_REST_TOKEN")
+        self.redis_url = settings.UPSTASH_REDIS_REST_URL
+        self.redis_token = settings.UPSTASH_REDIS_REST_TOKEN
         
         self.namespace = namespace
         # Configuración de PostgreSQL
-        self.db_url = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/atomum_db")
+        self.db_url = settings.POSTGRES_DATABASE_URL
         self._init_db()
 
     def _get_db_connection(self) -> Any:
