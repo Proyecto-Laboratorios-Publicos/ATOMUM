@@ -14,6 +14,19 @@ from atomum.inference.service import InferenceService
 from atomum.inference.stub_inference import StubInferenceClient
 from atomum.planning.planner import CognitivePlanner
 from runner import AutonomousRunner
+
+def sync_runtime_secrets() -> None:
+    """Sincroniza secretos de Streamlit Cloud hacia variables de entorno del proceso."""
+    for secret_key in ("GEMINI_API_KEY", "ATOMUM_LLM_MODEL", "GH_TOKEN"):
+        val = os.getenv(secret_key, "")
+        if not val:
+            try:
+                val = st.secrets.get(secret_key, "")
+            except Exception:
+                val = ""
+        if val:
+            os.environ[secret_key] = val
+            
 from config.settings import settings
 
 # Importación robusta del escáner de puertos con manejo de excepciones detallado
@@ -124,18 +137,6 @@ def run_async(coro):
         finally:
             new_loop.close()
     return loop.run_until_complete(coro)
-
-def sync_runtime_secrets() -> None:
-    """Sincroniza secretos de Streamlit Cloud hacia variables de entorno del proceso."""
-    for secret_key in ("GEMINI_API_KEY", "ATOMUM_LLM_MODEL", "GH_TOKEN"):
-        val = os.getenv(secret_key, "")
-        if not val:
-            try:
-                val = st.secrets.get(secret_key, "")
-            except Exception:
-                val = ""
-        if val:
-            os.environ[secret_key] = val
 
 # Configuración de la página con layout amplio
 st.set_page_config(
