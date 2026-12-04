@@ -4,8 +4,8 @@ Panel principal unificado con Consola Cognitiva, Ciclo de Auto-Mejora y Escáner
 """
 
 import asyncio
-import os
 import sys
+import os 
 from typing import Any, Dict
 import streamlit as st
 
@@ -167,7 +167,7 @@ inference, context_store, planner, auto_runner, active_mode = load_atomum_modula
 async def execute_modular_pipeline(instruction: str) -> str:
     await context_store.set("last_instruction", {"prompt": instruction})
     plan = await planner.create_plan(instruction, {"source": "streamlit_ui"})
-    model_id = settings.MODEL_NAME)
+    model_id = settings.MODEL_NAME
     
     result = await inference.run(
         model_id=model_id,
@@ -247,7 +247,7 @@ with tab_ops:
 # PESTAÑA 2: Laboratorio de Auto-Mejora (GitHub PR Loop)
 # -----------------------------------------------------------------
 with tab_self_improve:
-    gh_configured = bool(os.getenv("GH_TOKEN", ""))
+    gh_configured = bool(settings.GH_TOKEN)
     st.markdown(
         f"""
         <div class="card">
