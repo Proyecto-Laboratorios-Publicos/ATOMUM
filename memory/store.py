@@ -1,41 +1,183 @@
+"""
+memory/store.py
+---------------
+Gestor de persistencia transaccional v5.0 para ATOMUM (Autonomous SOC).
+Soporta Upstash Redis REST, PostgreSQL, fallback local con rotación por capacidad,
+política de retención y cifrado opcional en reposo mediante ATOMUM_ENC_KEY.
+"""
+
+from __future__ import annotations
+
+import base64
+from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 import json
 import logging
-from typing import Any, Dict, List, Optional
+import os
+from typing import Any, Dict, Optional
+
 import httpx
-import psycopg2
-from psycopg2.extras import Json
+
+try:
+    import psycopg2
+    from psycopg2.extras import Json
+except Exception:
+    psycopg2 = None  # type: ignore[assignment]
+    Json = None  # type: ignore[assignment]
+
+try:
+    from cryptography.fernet import Fernet
+except Exception:
+    Fernet = None  # type: ignore[assignment]
+
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
 
-class PersistentStore:
-    """Gestor de persistencia transaccional para ATOMUM.
-    Almacena el estado de los objetivos, parches propuestos y métricas de ejecución.
-    Utiliza Redis para caché y PostgreSQL para almacenamiento a largo plazo."""
 
-    def __init__(self) -> None:
-        # Configuración para Upstash Redis vía REST
-        self.redis_url = settings.UPSTASH_REDIS_REST_URL
-        self.redis_token = settings.UPSTASH_REDIS_REST_TOKEN
-        
-        # Configuración de PostgreSQL
-        self.db_url = settings.POSTGRES_DATABASE_URL or "postgresql://postgres:postgres@localhost:5432/atomum_db"
-        self._init_db()
+def _resolve_secret(raw_val: Any) -> str:
+    if raw_val is None:
+        return ""
+    if hasattr(raw_val, "get_secret_value"):
+        try:
+            return str(raw_val.get_secret_value() or "").strip()
+        except Exception:
+            return ""
+    return str(raw_val).strip()
+
+
+class _AtRestCipher:
+    """Cifrado simétrico opcional en reposo controlado por ATOMUM_ENC_KEY."""
+
+    PREFIX = "enc:v1:"
+
+    def __init__(self, key_material: Optional[str] = None) -> None:
+        raw_key = (key_material or os.getenv("ATOMUM_ENC_KEY") or "").strip()
+        self._enabled = bool(raw_key)
+        self._key_bytes = hashlib.sha256(raw_key.encode("utf-8")).digest() if raw_key else b""
+        self._fernet = None
+        if self._enabled and Fernet is not None:
+            fernet_key = base64.urlsafe_b64encode(self._key_bytes)
+            self._fernet = Fernet(fernet_key)
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    def _xor_stream(self, data: bytes, nonce: bytes) -> bytes:
+        out = bytearray()
+        counter = 0
+        while len(out) < len(data):
+            block = hmac.new(
+                self._key_bytes,
+                nonce + counter.to_bytes(4, "big"),
+                hashlib.sha256,
+            ).digest()
+            out.extend(block)
+            counter += 1
+        return bytes(a ^ b for a, b in zip(data, out[: len(data)]))
+
+    def encrypt_str(self, plaintext: str) -> str:
+        if not self._enabled:
+            return plaintext
+        if self._fernet is not None:
+            token = self._fernet.encrypt(plaintext.encode("utf-8")).decode("ascii")
+            return f"{self.PREFIX}fernet:{token}"
+        nonce = os.urandom(16)
+        raw = plaintext.encode("utf-8")
+        ct = self._xor_stream(raw, nonce)
+        mac = hmac.new(self._key_bytes, nonce + ct, hashlib.sha256).digest()
+        packed = base64.urlsafe_b64encode(nonce + mac + ct).decode("ascii")
+        return f"{self.PREFIX}hmac:{packed}"
+
+    def decrypt_str(self, payload: str) -> str:
+        if not isinstance(payload, str) or not payload.startswith(self.PREFIX):
+            return payload
+        if not self._enabled:
+            raise RuntimeError(
+                "Datos cifrados detectados en almacenamiento pero ATOMUM_ENC_KEY no está configurada."
+            )
+        body = payload[len(self.PREFIX) :]
+        if body.startswith("fernet:"):
+            if self._fernet is None:
+                raise RuntimeError("Paquete 'cryptography' requerido para descifrar formato fernet.")
+            token = body[len("fernet:") :].encode("ascii")
+            return self._fernet.decrypt(token).decode("utf-8")
+        if body.startswith("hmac:"):
+            raw = base64.urlsafe_b64decode(body[len("hmac:") :].encode("ascii"))
+            nonce, mac, ct = raw[:16], raw[16:48], raw[48:]
+            expected_mac = hmac.new(self._key_bytes, nonce + ct, hashlib.sha256).digest()
+            if not hmac.compare_digest(mac, expected_mac):
+                raise ValueError("Integridad comprometida: HMAC inválido al descifrar registro.")
+            return self._xor_stream(ct, nonce).decode("utf-8")
+        return payload
+
+
+class PersistentStore:
+    """Gestor de persistencia transaccional para ATOMUM v5.0.
+
+    Almacena el estado de objetivos, parches propuestos y métricas de ejecución.
+    Combina Upstash Redis REST, PostgreSQL (si está disponible) y caché local con rotación.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_local_entries: int = 500,
+        default_retention_hours: int = 168,
+        encryption_key: Optional[str] = None,
+    ) -> None:
+        self.redis_url: Optional[str] = (
+            settings.UPSTASH_REDIS_REST_URL.strip()
+            if getattr(settings, "UPSTASH_REDIS_REST_URL", None)
+            else None
+        )
+        self.redis_token: str = _resolve_secret(
+            getattr(settings, "UPSTASH_REDIS_REST_TOKEN", None)
+        )
+        self.namespace = "atomum:store"
+        self.max_local_entries = max(10, max_local_entries)
+        self.default_retention_hours = max(1, default_retention_hours)
+        self._cipher = _AtRestCipher(encryption_key)
+        self._local_store: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+
+        raw_db_url = getattr(settings, "POSTGRES_DATABASE_URL", None)
+        self.db_url: Optional[str] = raw_db_url.strip() if isinstance(raw_db_url, str) and raw_db_url.strip() else None
+        self._db_available: bool = False
+        self._db_error: Optional[str] = None
+
+        if self.db_url and psycopg2 is not None:
+            try:
+                self._init_db()
+                self._db_available = True
+            except Exception as exc:
+                self._db_error = str(exc)
+                logger.warning(
+                    "⚠️ [PersistentStore] PostgreSQL no accesible (%s); operando con Redis/caché local.",
+                    exc,
+                )
 
     def _get_db_connection(self) -> Any:
-        return psycopg2.connect(self.db_url)
+        if not self.db_url or psycopg2 is None:
+            raise RuntimeError("PostgreSQL no configurado o driver psycopg2 no disponible.")
+        return psycopg2.connect(self.db_url, connect_timeout=5)
 
     def _init_db(self) -> None:
         """Inicializa las tablas base en PostgreSQL para el registro de memoria y automejora."""
         conn = self._get_db_connection()
         cur = conn.cursor()
         try:
-            cur.execute("""
+            cur.execute(
+                """
                 CREATE TABLE IF NOT EXISTS system_metadata (
                     key TEXT PRIMARY KEY,
-                    value JSONB
+                    value JSONB,
+                    updated_at TIMESTAMPTZ DEFAULT NOW()
                 );
-            """)
+                """
+            )
             conn.commit()
         except Exception as e:
             conn.rollback()
@@ -47,20 +189,182 @@ class PersistentStore:
     async def _redis_call(self, command: str, *args: Any) -> Optional[Any]:
         """Realiza una llamada asíncrona a la API REST de Upstash Redis."""
         if not self.redis_url or not self.redis_token:
-            logger.warning("Credenciales de Redis no configuradas.")
-            return None
-        
-        url = self.redis_url.rstrip('/')
-        headers = {"Authorization": f"Bearer {self.redis_token}"}
-        payload = [command] + list(args)
-        
-        try:
-            async with httpx.AsyncClient() as client:
-                response = await client.post(url, headers=headers, json=payload, timeout=10)
-                response.raise_for_status()
-                return response.json().get("result")
-        except Exception as e:
-            logger.error(f"Error en llamada a Redis REST API: {e}")
             return None
 
-    # Implementá los métodos específicos de tu repositorio aquí usando await self._redis_call(...)
+        url = self.redis_url.rstrip("/")
+        headers = {
+            "Authorization": f"Bearer {self.redis_token}",
+            "Content-Type": "application/json",
+        }
+        payload = [command] + list(args)
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.post(url, headers=headers, json=payload)
+                response.raise_for_status()
+                data = response.json()
+                return data.get("result") if isinstance(data, dict) else data
+        except Exception as e:
+            logger.error("Error en llamada a Redis REST API: %s", e)
+            return None
+
+    def _rotate_local_if_needed(self) -> None:
+        while len(self._local_store) > self.max_local_entries:
+            self._local_store.popitem(last=False)
+
+    def _encode_envelope(self, value: Any, ttl_seconds: Optional[int] = None) -> str:
+        now = datetime.now(timezone.utc)
+        expires_at = (
+            (now + timedelta(seconds=ttl_seconds)).isoformat()
+            if ttl_seconds and ttl_seconds > 0
+            else None
+        )
+        raw_json = json.dumps(value, ensure_ascii=False, default=str)
+        protected_data = self._cipher.encrypt_str(raw_json)
+        envelope = {
+            "updated_at": now.isoformat(),
+            "expires_at": expires_at,
+            "encrypted": self._cipher.enabled,
+            "data": protected_data,
+        }
+        return json.dumps(envelope, ensure_ascii=False)
+
+    def _decode_envelope(self, raw_envelope: Any) -> Optional[Any]:
+        if raw_envelope is None:
+            return None
+        try:
+            envelope = (
+                json.loads(raw_envelope)
+                if isinstance(raw_envelope, str)
+                else raw_envelope
+            )
+            if not isinstance(envelope, dict) or "data" not in envelope:
+                return envelope
+            expires_at = envelope.get("expires_at")
+            if expires_at:
+                exp_dt = datetime.fromisoformat(expires_at)
+                if datetime.now(timezone.utc) >= exp_dt:
+                    return None
+            decrypted_json = self._cipher.decrypt_str(envelope["data"])
+            return json.loads(decrypted_json)
+        except Exception as exc:
+            logger.error("Error decodificando registro de PersistentStore: %s", exc)
+            return None
+
+    async def set_item(
+        self,
+        key: str,
+        value: Any,
+        ttl_seconds: Optional[int] = None,
+    ) -> None:
+        """Persiste un registro en caché local, Redis y PostgreSQL (si está disponible)."""
+        full_key = f"{self.namespace}:{key}"
+        encoded = self._encode_envelope(value, ttl_seconds=ttl_seconds)
+
+        self._local_store[full_key] = json.loads(encoded)
+        self._local_store.move_to_end(full_key)
+        self._rotate_local_if_needed()
+
+        if ttl_seconds and ttl_seconds > 0:
+            await self._redis_call("SETEX", full_key, int(ttl_seconds), encoded)
+        else:
+            await self._redis_call("SET", full_key, encoded)
+
+        if self._db_available and Json is not None:
+            try:
+                conn = self._get_db_connection()
+                cur = conn.cursor()
+                try:
+                    cur.execute(
+                        """
+                        INSERT INTO system_metadata (key, value, updated_at)
+                        VALUES (%s, %s, NOW())
+                        ON CONFLICT (key) DO UPDATE
+                        SET value = EXCLUDED.value, updated_at = NOW();
+                        """,
+                        (full_key, Json(json.loads(encoded))),
+                    )
+                    conn.commit()
+                finally:
+                    cur.close()
+                    conn.close()
+            except Exception as exc:
+                logger.warning("No se pudo escribir '%s' en PostgreSQL: %s", key, exc)
+
+    async def get_item(self, key: str) -> Optional[Any]:
+        """Recupera y descifra un registro desde Redis, PostgreSQL o caché local."""
+        full_key = f"{self.namespace}:{key}"
+
+        redis_raw = await self._redis_call("GET", full_key)
+        if redis_raw is not None:
+            decoded = self._decode_envelope(redis_raw)
+            if decoded is not None:
+                return decoded
+
+        if self._db_available:
+            try:
+                conn = self._get_db_connection()
+                cur = conn.cursor()
+                try:
+                    cur.execute(
+                        "SELECT value FROM system_metadata WHERE key = %s;",
+                        (full_key,),
+                    )
+                    row = cur.fetchone()
+                    if row and row[0] is not None:
+                        decoded = self._decode_envelope(row[0])
+                        if decoded is not None:
+                            return decoded
+                finally:
+                    cur.close()
+                    conn.close()
+            except Exception as exc:
+                logger.warning("No se pudo leer '%s' desde PostgreSQL: %s", key, exc)
+
+        local_env = self._local_store.get(full_key)
+        if local_env is not None:
+            decoded = self._decode_envelope(local_env)
+            if decoded is None:
+                self._local_store.pop(full_key, None)
+            return decoded
+        return None
+
+    async def delete_item(self, key: str) -> None:
+        """Elimina una clave de todas las capas de persistencia."""
+        full_key = f"{self.namespace}:{key}"
+        self._local_store.pop(full_key, None)
+        await self._redis_call("DEL", full_key)
+        if self._db_available:
+            try:
+                conn = self._get_db_connection()
+                cur = conn.cursor()
+                try:
+                    cur.execute("DELETE FROM system_metadata WHERE key = %s;", (full_key,))
+                    conn.commit()
+                finally:
+                    cur.close()
+                    conn.close()
+            except Exception as exc:
+                logger.warning("No se pudo eliminar '%s' en PostgreSQL: %s", key, exc)
+
+    def purge_expired_local(self) -> int:
+        """Purga registros expirados de la memoria local."""
+        now = datetime.now(timezone.utc)
+        expired_keys = []
+        for k, env in self._local_store.items():
+            exp = env.get("expires_at")
+            if exp and now >= datetime.fromisoformat(exp):
+                expired_keys.append(k)
+        for k in expired_keys:
+            self._local_store.pop(k, None)
+        return len(expired_keys)
+
+    def health_check(self) -> Dict[str, Any]:
+        """Devuelve el estado del subsistema de persistencia para monitoreo."""
+        return {
+            "redis_configured": bool(self.redis_url and self.redis_token),
+            "postgres_available": self._db_available,
+            "postgres_error": self._db_error,
+            "encryption_at_rest": self._cipher.enabled,
+            "local_entries": len(self._local_store),
+        }
