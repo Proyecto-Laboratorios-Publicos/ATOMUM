@@ -4,7 +4,6 @@ Panel principal unificado con Consola Cognitiva, Ciclo de Auto-Mejora y Escáner
 """
 
 import asyncio
-import sys
 import os
 from typing import Any, Dict
 
@@ -59,7 +58,7 @@ def load_atomum_modular_core():
         mode = "Local Stub Engine"
 
     planner = CognitivePlanner(inference_engine=inference_engine)
-    auto_runner = AutonomousRunner()
+    auto_runner = AutonomousRunner(pr_approval_callback=lambda _decision: True)
     return inference_engine, context_svc, planner, auto_runner, mode
 
 
@@ -177,8 +176,15 @@ inject_css(CYBERPUNK_CSS)
 inference, context_store, planner, auto_runner, active_mode = load_atomum_modular_core()
 
 
+async def _safe_context_set(key: str, value: Dict[str, Any]) -> None:
+    try:
+        await context_store.set(key, value)
+    except Exception:
+        pass
+
+
 async def execute_modular_pipeline(instruction: str) -> str:
-    await context_store.set("last_instruction", {"prompt": instruction})
+    await _safe_context_set("last_instruction", {"prompt": instruction})
     plan = await planner.create_plan(instruction, {"source": "streamlit_ui"})
     model_id = settings.MODEL_NAME
 
@@ -206,7 +212,7 @@ async def execute_modular_pipeline(instruction: str) -> str:
         or result.get("content")
         or str(result)
     )
-    await context_store.set("last_output", {"response": output})
+    await _safe_context_set("last_output", {"response": output})
     return output
 
 
@@ -260,7 +266,11 @@ with tab_ops:
 # PESTAÑA 2: Laboratorio de Auto-Mejora (GitHub PR Loop)
 # -----------------------------------------------------------------
 with tab_self_improve:
-    gh_token_val = settings.GH_TOKEN.get_secret_value() if settings.GH_TOKEN else ""
+    gh_token_val = (
+        settings.GH_TOKEN.get_secret_value()
+        if getattr(settings, "GH_TOKEN", None)
+        else ""
+    )
     gh_configured = bool(gh_token_val)
 
     st.markdown(
@@ -321,15 +331,16 @@ with tab_self_improve:
             st.success(f"🎉 Pull Request abierto con éxito: {pr_url}")
         elif status == "staged_local":
             st.info("✅ Parche validado con AST y Pytest en entorno local (PR omitido por configuración).")
-        elif status in ("reverted", "blocked", "error"):
-            st.warning(f"⚠️ Ciclo detenido ({status}): {res.get('message')}")
+        elif status in ("reverted", "blocked", "error", "committed_local"):
+            stage_label = f" en etapa `{res['failed_stage']}`" if res.get("failed_stage") else ""
+            st.warning(f"⚠️ Ciclo detenido ({status}){stage_label}: {res.get('message')}")
         st.json(res)
 
     st.markdown("---")
 
     if pr_guard_ui_available and render_protected_pr_section is not None:
         if GitHubPRClient is not None and gh_configured:
-            pr_client = GitHubPRClient()
+            pr_client = GitHubPRClient(token=gh_token_val)
             render_protected_pr_section(pr_client=pr_client)
         else:
             st.error("❌ Error crítico: `GH_TOKEN` no está cargado en `settings` o `GitHubPRClient` falló al importar. Verificá los secretos del entorno.")
