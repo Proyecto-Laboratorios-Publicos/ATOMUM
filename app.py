@@ -18,8 +18,8 @@ from config.settings import settings
 
 
 def sync_runtime_secrets() -> None:
-    """Sincroniza secretos de Streamlit Cloud hacia variables de entorno del proceso."""
-    for secret_key in ("GEMINI_API_KEY", "ATOMUM_LLM_MODEL", "GH_TOKEN", "POSTGRES_DATABASE_URL", "UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"):
+    secrets_to_sync = ("GEMINI_API_KEY", "ATOMUM_LLM_MODEL", "GH_TOKEN", "POSTGRES_DATABASE_URL", "UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN")
+    for secret_key in secrets_to_sync:
         val = os.getenv(secret_key, "")
         if not val:
             try:
