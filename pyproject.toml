@@ -2,7 +2,7 @@
 name = "atomum"
 version = "1.0.0"
 description = "Framework autónomo de orquestación de agentes con arquitectura modular y motor cognitivo integrado"
-authors = ["Lucas <lucas@atomum.ai>"]
+authors = ["ATM TOKEN>"]
 readme = "README.md"
 packages = [{include = "atomum"}]
 
