@@ -1,12 +1,17 @@
 """
 runner.py
 ---------
-Orquestador principal del ciclo de auto-mejora autónoma de ATOMUM.
+Orquestador principal v5.0 del ciclo de auto-mejora autónoma de ATOMUM.
+Genera propuestas de código, valida AST y pytest, produce diff unificado,
+y publica ramas/PRs reales vía Git local o GitHub REST API.
 """
+
+from __future__ import annotations
 
 import ast
 import asyncio
 from datetime import datetime, timezone
+import difflib
 import json
 import logging
 import os
@@ -14,10 +19,10 @@ import re
 import sys
 from typing import Any, Callable, Dict, Optional
 
-from config.settings import settings
 from atomum.context.service import ContextService
 from atomum.inference.service import InferenceService
 from atomum.inference.stub_inference import StubInferenceClient
+from config.settings import settings
 from core.governance import ActionImpact, GovernanceController, ScopePolicy
 from skills.file_tools import FileTools
 from skills.git_ops import GitOperations
@@ -27,6 +32,11 @@ try:
     from core.guardrails import validate_user_code
 except Exception:
     validate_user_code = None
+
+try:
+    from autonomous_loop.github_pr_client import GitHubPRClient
+except Exception:
+    GitHubPRClient = None  # type: ignore[assignment]
 
 logger = logging.getLogger("atomum.runner")
 if not logger.handlers:
@@ -88,6 +98,16 @@ class AutonomousRunner:
         if details:
             payload.update(details)
         return payload
+
+    @staticmethod
+    def _build_unified_diff(target_file: str, original_code: str, updated_code: str) -> str:
+        diff_lines = difflib.unified_diff(
+            original_code.splitlines(keepends=True),
+            updated_code.splitlines(keepends=True),
+            fromfile=f"a/{target_file}",
+            tofile=f"b/{target_file}",
+        )
+        return "".join(diff_lines)
 
     @staticmethod
     def _parse_proposal_response(raw_text: str, target_file: str, default_goal: str) -> dict:
@@ -277,15 +297,30 @@ class AutonomousRunner:
             return False, f"Validación AST fallida: {syn_err}", normalized
 
     @staticmethod
-    def _pytest_failed(test_output: str) -> bool:
-        lowered = (test_output or "").lower()
-        return bool(
+    def _normalize_command_output(raw_output: Any) -> tuple[bool, str]:
+        """Normaliza la salida de execute_safe_command (dict o str) a (failed, text)."""
+        if isinstance(raw_output, dict):
+            stdout = str(raw_output.get("stdout") or "")
+            stderr = str(raw_output.get("stderr") or "")
+            combined = "\n".join(part for part in (stdout, stderr) if part).strip()
+            if "ok" in raw_output:
+                return (not bool(raw_output["ok"])), combined or str(raw_output)
+            returncode = raw_output.get("returncode")
+            if isinstance(returncode, int):
+                return (returncode != 0), combined or str(raw_output)
+            text = combined or str(raw_output)
+        else:
+            text = str(raw_output or "")
+
+        lowered = text.lower()
+        failed = bool(
             re.search(r"\b\d+\s+failed\b", lowered)
             or re.search(r"\b\d+\s+error\b", lowered)
             or "traceback (most recent call last)" in lowered
             or "no module named pytest" in lowered
             or "timed out" in lowered
         )
+        return failed, text
 
     async def _request_code_proposal(
         self,
@@ -369,10 +404,15 @@ class AutonomousRunner:
         proposal["updated_code"] = final_code
         return {"ok": True, "proposal": proposal, "raw_content": raw_content}
 
-    def _authorize_pr_creation(self, target_file: str, *, auto_approve_explicit_run: bool = True) -> tuple[bool, str]:
+    def _authorize_pr_creation(
+        self,
+        target_file: str,
+        *,
+        auto_approve_explicit_run: bool = True,
+    ) -> tuple[bool, str]:
         if self.governance.emergency_stop.is_triggered:
             reason = (
-                self.governance.emergency_stop.status.get("reason")
+                self.governance.emergency_stop.halt_reason
                 or "EmergencyStop activo"
             )
             return False, f"Creación de PR bloqueada por EmergencyStop: {reason}"
@@ -405,6 +445,60 @@ class AutonomousRunner:
         if not decision.allowed:
             return False, f"Creación de PR no autorizada ({decision.code}): {decision.reason}"
         return True, "Autorizado"
+
+    def _publish_via_github_api(
+        self,
+        *,
+        branch_name: str,
+        target_file: str,
+        updated_code: str,
+        pr_title: str,
+        pr_body: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Publica rama, commit sobre el archivo real y PR directo vía GitHub API."""
+        token = os.getenv("GH_TOKEN") or (
+            settings.GH_TOKEN.get_secret_value()
+            if getattr(settings, "GH_TOKEN", None)
+            else ""
+        )
+        if not token or GitHubPRClient is None:
+            return None
+
+        try:
+            client = GitHubPRClient(token=token)
+            owner, repo = self.repo_slug.split("/", 1)
+            if hasattr(client, "create_branch"):
+                client.create_branch(owner=owner, repo=repo, new_branch=branch_name, base_branch="main")
+            if hasattr(client, "upsert_file"):
+                client.upsert_file(
+                    owner=owner,
+                    repo=repo,
+                    path=target_file,
+                    content=updated_code,
+                    message=f"feat(atomum): {pr_title}",
+                    branch=branch_name,
+                )
+            elif hasattr(client, "commit_file"):
+                client.commit_file(
+                    owner=owner,
+                    repo=repo,
+                    path=target_file,
+                    content=updated_code,
+                    message=f"feat(atomum): {pr_title}",
+                    branch=branch_name,
+                )
+            if hasattr(client, "create_pull_request"):
+                return client.create_pull_request(
+                    owner=owner,
+                    repo=repo,
+                    title=f"[ATOMUM] {pr_title}",
+                    body=pr_body,
+                    head=branch_name,
+                    base="main",
+                )
+        except Exception as exc:
+            logger.warning("⚠️ [Runner:GitHubAPI] Fallo en publicación directa vía API: %s", exc)
+        return None
 
     async def propose_improvement(
         self,
@@ -458,10 +552,12 @@ class AutonomousRunner:
         updated_code = proposal["updated_code"]
         pr_title = proposal["title"]
         pr_summary = proposal["summary"]
+        unified_diff = self._build_unified_diff(target_file, original_code, updated_code)
 
         if updated_code.strip() == original_code.strip():
             return {
                 "status": "noop",
+                "target_file": target_file,
                 "message": "El núcleo determinó que no se requieren cambios.",
             }
 
@@ -476,22 +572,35 @@ class AutonomousRunner:
             f"{sys.executable} -m pytest tests/unit "
             "--ignore=tests/unit/memory/semantic/test_semantic_memory_manager.py -q"
         )
-        test_output = self.system.execute_safe_command(pytest_cmd, timeout_sec=45)
-        if self._pytest_failed(test_output):
+        raw_test_output = self.system.execute_safe_command(pytest_cmd, timeout_sec=45)
+        tests_failed, test_summary = self._normalize_command_output(raw_test_output)
+
+        if tests_failed:
             self.files.write_text_file(target_file, original_code)
             return self._fail(
                 "pytest_validation",
                 "Los tests unitarios fallaron. Cambios revertidos automáticamente.",
                 status="reverted",
-                details={"test_output": test_output},
+                details={
+                    "target_file": target_file,
+                    "title": pr_title,
+                    "summary": pr_summary,
+                    "candidate_code": updated_code,
+                    "diff": unified_diff,
+                    "test_output": test_summary,
+                },
             )
 
         if not open_pr:
+            self.files.write_text_file(target_file, original_code)
             return {
                 "status": "staged_local",
+                "target_file": target_file,
                 "title": pr_title,
                 "summary": pr_summary,
-                "test_output": test_output,
+                "candidate_code": updated_code,
+                "diff": unified_diff,
+                "test_output": test_summary,
             }
 
         allowed_pr, auth_reason = self._authorize_pr_creation(target_file)
@@ -501,54 +610,77 @@ class AutonomousRunner:
                 "governance_authorization",
                 auth_reason,
                 status="blocked",
-                details={"title": pr_title, "summary": pr_summary},
+                details={
+                    "target_file": target_file,
+                    "title": pr_title,
+                    "summary": pr_summary,
+                    "candidate_code": updated_code,
+                    "diff": unified_diff,
+                },
             )
 
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         branch_name = f"atomum/proposal-{stamp}"
-        if not self.git_ops.create_proposal_branch(branch_name):
-            self.files.write_text_file(target_file, original_code)
-            return self._fail(
-                "git_create_branch",
-                f"No se pudo crear la rama local '{branch_name}' en Git.",
-            )
-
-        if not self.git_ops.commit_changes(f"feat(atomum): {pr_title}"):
-            return self._fail(
-                "git_commit",
-                f"No se pudo realizar el commit en la rama '{branch_name}'.",
-                details={"branch": branch_name},
-            )
-
-        if not self.git_ops.push_branch(branch_name):
-            return self._fail(
-                "git_push",
-                f"Commit creado en rama local '{branch_name}', pero falló el push remoto (verifica permisos de repo en GH_TOKEN o git remote).",
-                status="committed_local",
-                details={"branch": branch_name},
-            )
-
         pr_body = (
             f"### Propuesta Autónoma de ATOMUM\n\n"
             f"- **Archivo modificado:** `{target_file}`\n"
             f"- **Objetivo:** {goal}\n"
             f"- **Resumen técnico:** {pr_summary}\n"
-            f"- **Validación AST & Pytest:** `{test_output}`\n"
+            f"- **Validación AST & Pytest:** `{test_summary}`\n"
         )
-        pr_res = self.git_ops.create_pull_request(
-            title=f"[ATOMUM] {pr_title}",
-            body=pr_body,
-            head_branch=f"{self.repo_slug.split('/')[0]}:{branch_name}",
-            repo_slug=self.repo_slug,
+
+        # Intentar primero vía Git local; si el entorno efímero no permite push, usar GitHub REST API
+        local_git_ok = (
+            self.git_ops.create_proposal_branch(branch_name)
+            and self.git_ops.commit_changes(f"feat(atomum): {pr_title}")
+            and self.git_ops.push_branch(branch_name)
         )
-        if pr_res.get("status") != "ok":
+
+        if local_git_ok:
+            pr_res = self.git_ops.create_pull_request(
+                title=f"[ATOMUM] {pr_title}",
+                body=pr_body,
+                head_branch=f"{self.repo_slug.split('/')[0]}:{branch_name}",
+                repo_slug=self.repo_slug,
+            )
+        else:
+            self.files.write_text_file(target_file, original_code)
+            api_pr = self._publish_via_github_api(
+                branch_name=branch_name,
+                target_file=target_file,
+                updated_code=updated_code,
+                pr_title=pr_title,
+                pr_body=pr_body,
+            )
+            if api_pr is not None:
+                pr_res = api_pr
+            else:
+                return self._fail(
+                    "git_push",
+                    f"No se pudo publicar la rama '{branch_name}' ni vía Git local ni vía GitHub API.",
+                    status="committed_local",
+                    details={
+                        "branch": branch_name,
+                        "target_file": target_file,
+                        "title": pr_title,
+                        "summary": pr_summary,
+                        "candidate_code": updated_code,
+                        "diff": unified_diff,
+                        "test_output": test_summary,
+                    },
+                )
+
+        if pr_res.get("status") not in ("ok", "created", "created_with_approval") and not pr_res.get("pr_url"):
             return self._fail(
                 "github_pr_api",
                 pr_res.get("message") or pr_res.get("error") or "GitHub API rechazó la creación del PR.",
                 details={
                     "branch": branch_name,
+                    "target_file": target_file,
                     "title": pr_title,
                     "summary": pr_summary,
+                    "candidate_code": updated_code,
+                    "diff": unified_diff,
                     "pr": pr_res,
                 },
             )
@@ -557,8 +689,12 @@ class AutonomousRunner:
         return {
             "status": "pr_opened",
             "branch": branch_name,
+            "target_file": target_file,
             "title": pr_title,
             "summary": pr_summary,
+            "candidate_code": updated_code,
+            "diff": unified_diff,
+            "test_output": test_summary,
             "pr": pr_res,
         }
 
