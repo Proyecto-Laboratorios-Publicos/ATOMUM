@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     )
     
     # Configuración de base de datos PostgreSQL
-    POSTGRES_DATABASE_URL: Optional[SecretStr] = Field(
+    POSTGRES_DATABASE_URL: Optional[str] = Field(
         default=None,
         description="URL de conexión para la base de datos PostgreSQL",
     )
