@@ -19,7 +19,7 @@ class PersistentStore:
         self.redis_token = settings.UPSTASH_REDIS_REST_TOKEN
         
         # Configuración de PostgreSQL
-        self.db_url = settings.POSTGRES_DATABASE_URL
+        self.db_url = settings.POSTGRES_DATABASE_URL or "postgresql://postgres:postgres@localhost:5432/atomum_db"
         self._init_db()
 
     def _get_db_connection(self) -> Any:
