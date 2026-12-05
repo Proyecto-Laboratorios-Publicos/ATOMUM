@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+from datetime import datetime, timezone
+import hashlib
 import json
 import re
-from datetime import datetime, timezone
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -33,7 +36,30 @@ class CBOMAsset(BaseModel):
     signature_algorithm: Optional[str] = None
     pqc_readiness: str = "needs_assessment"
     posture_flags: List[str] = Field(default_factory=list)
+    cbom_sha256: str = ""
     observed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    def model_post_init(self, __context: Any) -> None:
+        if not self.cbom_sha256:
+            canonical = json.dumps(
+                {
+                    "asset_id": self.asset_id,
+                    "target": self.target,
+                    "port": self.port,
+                    "protocol": self.protocol,
+                    "tls_version": self.tls_version,
+                    "cipher_suite": self.cipher_suite,
+                    "key_algorithm": self.key_algorithm,
+                    "key_bits": self.key_bits,
+                    "signature_algorithm": self.signature_algorithm,
+                    "pqc_readiness": self.pqc_readiness,
+                    "posture_flags": self.posture_flags,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            )
+            self.cbom_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _parse_cvss(raw_value: Any) -> Optional[float]:
@@ -58,24 +84,76 @@ def _parse_int_safe(raw_value: Any) -> Optional[int]:
 
 
 class OfflineCPERepository:
-    """Consulta determinista y offline sobre cpe_database.json."""
+    """Consulta determinista y offline sobre cpe_database.json con caché TTL."""
 
-    def __init__(self, entries: List[Dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        entries: List[Dict[str, Any]],
+        *,
+        ttl_seconds: float = 300.0,
+        max_cache_entries: int = 1024,
+    ) -> None:
         self.entries = entries
+        self.ttl_seconds = max(0.0, float(ttl_seconds))
+        self.max_cache_entries = max(16, int(max_cache_entries))
+        self._cache: OrderedDict[str, Tuple[float, List[CPEMatch]]] = OrderedDict()
 
     @classmethod
-    def from_json_file(cls, db_path: str | Path) -> "OfflineCPERepository":
+    def from_json_file(
+        cls,
+        db_path: str | Path,
+        *,
+        ttl_seconds: float = 300.0,
+        max_cache_entries: int = 1024,
+    ) -> "OfflineCPERepository":
         path = Path(db_path)
         if not path.exists():
             raise FileNotFoundError(f"No se encontró la base CPE local en: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(payload, list):
-            return cls(payload)
+            return cls(
+                payload,
+                ttl_seconds=ttl_seconds,
+                max_cache_entries=max_cache_entries,
+            )
         if isinstance(payload, dict) and isinstance(payload.get("entries"), list):
-            return cls(payload["entries"])
+            return cls(
+                payload["entries"],
+                ttl_seconds=ttl_seconds,
+                max_cache_entries=max_cache_entries,
+            )
         raise ValueError(
             "Formato inválido en cpe_database.json: se esperaba lista o dict con 'entries'."
         )
+
+    def clear_cache(self) -> None:
+        """Limpia todas las entradas cacheadas de correlación CPE."""
+        self._cache.clear()
+
+    def _get_cached(self, cache_key: str) -> Optional[List[CPEMatch]]:
+        if self.ttl_seconds <= 0.0:
+            return None
+        entry = self._cache.get(cache_key)
+        if entry is None:
+            return None
+        expires_at, cached_matches = entry
+        if time.monotonic() >= expires_at:
+            self._cache.pop(cache_key, None)
+            return None
+        self._cache.move_to_end(cache_key)
+        return [m.model_copy(deep=True) for m in cached_matches]
+
+    def _put_cached(self, cache_key: str, matches: List[CPEMatch]) -> None:
+        if self.ttl_seconds <= 0.0:
+            return
+        expires_at = time.monotonic() + self.ttl_seconds
+        self._cache[cache_key] = (
+            expires_at,
+            [m.model_copy(deep=True) for m in matches],
+        )
+        self._cache.move_to_end(cache_key)
+        while len(self._cache) > self.max_cache_entries:
+            self._cache.popitem(last=False)
 
     @staticmethod
     def extract_service_tokens(banner_or_text: str) -> List[str]:
@@ -106,10 +184,16 @@ class OfflineCPERepository:
         return tokens
 
     def correlate_banner(self, banner_or_text: str) -> List[CPEMatch]:
-        """Correlaciona un banner o descripción de servicio contra la base CPE local."""
+        """Correlaciona un banner o descripción de servicio contra la base CPE local con caché TTL."""
         tokens = self.extract_service_tokens(banner_or_text)
         if not tokens:
             return []
+
+        cache_key = "|".join(sorted(set(tokens)))
+        cached = self._get_cached(cache_key)
+        if cached is not None:
+            return cached
+
         token_set = set(tokens)
         matches: List[CPEMatch] = []
 
@@ -166,6 +250,7 @@ class OfflineCPERepository:
             ),
             reverse=True,
         )
+        self._put_cached(cache_key, matches)
         return matches
 
 
@@ -183,6 +268,9 @@ class CBOMAnalyzer:
         port: Optional[int] = None,
         protocol: Optional[str] = None,
     ) -> CBOMAsset:
+        if not isinstance(observed_crypto, dict):
+            raise ValueError("observed_crypto debe ser un diccionario válido.")
+
         tls_ver_raw = observed_crypto.get("tls_version")
         cipher_raw = observed_crypto.get("cipher_suite")
         key_alg_raw = observed_crypto.get("key_algorithm")
