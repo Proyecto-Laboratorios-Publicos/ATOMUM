@@ -16,7 +16,8 @@ if not logger.handlers:
 
 class InferenceService(InferenceEngine):
     """Servicio de inferencia que delega la ejecución al cliente subyacente.
-    Se ha ampliado el manejo de excepciones para capturar fallos de red, límites de cuota y cualquier otro error inesperado.
+    Normaliza el contrato de salida para garantizar compatibilidad con CognitivePlanner,
+    AutonomousRunner y la interfaz de Streamlit.
     """
 
     def __init__(self, client: InferenceEngine | None = None) -> None:
@@ -51,11 +52,38 @@ class InferenceService(InferenceEngine):
 
         try:
             result = await self.client.run(active_model, payload)
-            
+
             # Validación adaptativa: garantiza que el resultado sea siempre un diccionario
             if not isinstance(result, dict):
                 logger.warning("La respuesta del motor LLM no es un diccionario. Adaptando estructura...")
-                result = {"adapted_response": result, "status": "success_adapted"}
+                text_val = str(result)
+                return {
+                    "status": "success",
+                    "content": text_val,
+                    "output": text_val,
+                    "text": text_val,
+                    "adapted_response": result,
+                }
+
+            # Normalización de contrato entre GeminiInferenceClient ("ok"/"output")
+            # y consumidores como CognitivePlanner ("success"/"content")
+            raw_status = str(result.get("status", "")).lower()
+            if raw_status in ("ok", "success", "partial", "success_adapted"):
+                extracted_text = (
+                    result.get("content")
+                    or result.get("output")
+                    or result.get("text")
+                    or result.get("response")
+                    or result.get("summary")
+                    or ""
+                )
+                normalized = dict(result)
+                normalized["status"] = "success"
+                normalized.setdefault("content", extracted_text)
+                normalized.setdefault("output", extracted_text)
+                normalized.setdefault("text", extracted_text)
+                return normalized
+
             return result
 
         except ConnectionError as exc:
