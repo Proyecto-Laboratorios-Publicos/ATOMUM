@@ -323,10 +323,12 @@ with tab_self_improve:
 
     if pr_guard_ui_available and render_protected_pr_section is not None:
         pr_client = None
-        if GitHubPRClient is not None and settings.GH_TOKEN.get_secret_value():
+        gh_token_valid = settings.GH_TOKEN is not None and bool(settings.GH_TOKEN.get_secret_value())
+        
+        if GitHubPRClient is not None and gh_token_valid:
             pr_client = GitHubPRClient()
         else:
-            if not settings.GH_TOKEN.get_secret_value():
+            if not gh_token_valid:
                 st.warning("⚠️ No se detectó `GH_TOKEN`: PR Guard operará en modo simulación (`_DryRunPullRequestClient`).")
             pr_client = _DryRunPullRequestClient()
         render_protected_pr_section(pr_client=pr_client)
