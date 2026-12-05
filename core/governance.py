@@ -14,6 +14,7 @@ import ipaddress
 import json
 import threading
 from typing import Any, Literal
+from urllib.parse import urlparse
 import uuid
 
 from pydantic import BaseModel, Field
@@ -39,6 +40,8 @@ class ActionImpact(str, Enum):
     """Clasificación del nivel de impacto o riesgo de una acción del agente."""
 
     READ_ONLY = "read_only"
+    NETWORK_READ = "network_read"
+    NETWORK_MUTATION = "network_mutation"
     PASSIVE_RECON = "passive_recon"
     ACTIVE_PROBE = "active_probe"
     LOW_IMPACT = "low_impact"
@@ -68,11 +71,13 @@ class ScopePolicy(BaseModel):
             ActionImpact.STATE_MUTATION.value,
             ActionImpact.WRITE_ACTION.value,
             ActionImpact.PR_CREATION.value,
+            ActionImpact.NETWORK_MUTATION.value,
         ]
     )
     max_steps: int = Field(default=50, ge=1)
     max_consecutive_errors: int = Field(default=4, ge=1)
     max_runtime_seconds: int = Field(default=900, ge=1)
+    max_audit_records: int = Field(default=5000, ge=100)
 
 
 class GovernanceDecision(BaseModel):
@@ -204,6 +209,22 @@ class EmergencyStop:
             self.halted = False
             self.halt_reason = None
 
+    def check_active(self) -> tuple[bool, str | None]:
+        """Verifica si la parada ya fue activada o si se excedió el tiempo máximo."""
+        with self._lock:
+            if self.halted:
+                return False, self.halt_reason
+
+            elapsed = (_utcnow() - self.started_at).total_seconds()
+            if elapsed > self.max_runtime_seconds:
+                self.halted = True
+                self.halt_reason = (
+                    f"Tiempo máximo de ejecución excedido ({self.max_runtime_seconds}s)"
+                )
+                return False, self.halt_reason
+
+            return True, None
+
     def record_step(self) -> tuple[bool, str | None]:
         with self._lock:
             if self.halted:
@@ -276,6 +297,14 @@ class ScopeGuard:
         ]
 
     @staticmethod
+    def _extract_hostname(candidate: str) -> str:
+        raw = candidate.strip()
+        if "://" in raw:
+            parsed = urlparse(raw)
+            return (parsed.hostname or "").strip().lower().rstrip(".")
+        return raw.lower().rstrip(".")
+
+    @staticmethod
     def _parse_ip(candidate: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
         cleaned = candidate.strip().split("%", 1)[0]
         try:
@@ -284,7 +313,7 @@ class ScopeGuard:
             return None
 
     def _host_allowed(self, host: str) -> bool:
-        normalized_host = host.strip().lower().rstrip(".")
+        normalized_host = self._extract_hostname(host)
         if not normalized_host or normalized_host in self._denied_hosts:
             return False
 
@@ -346,6 +375,7 @@ class HumanApprovalGate:
                 ActionImpact.CREDENTIAL_TEST.value,
                 ActionImpact.STATE_MUTATION.value,
                 ActionImpact.WRITE_ACTION.value,
+                ActionImpact.NETWORK_MUTATION.value,
             ]
         )
         self._requests: dict[str, dict[str, Any]] = {}
@@ -388,19 +418,28 @@ class HumanApprovalGate:
     def approve(self, request_id: str, approver: str) -> bool:
         with self._lock:
             req = self._requests.get(request_id)
-            if not req:
+            if not req or req.get("status") != "pending":
                 return False
             req["status"] = "approved"
             req["approved_by"] = approver
             req["decided_at"] = _utcnow().isoformat()
             return True
 
-    def is_approved(self, request_id: str | None) -> bool:
+    def is_approved(
+        self,
+        request_id: str | None,
+        *,
+        target: str | None = None,
+    ) -> bool:
         if not request_id:
             return False
         with self._lock:
             req = self._requests.get(request_id)
-            return bool(req and req.get("status") == "approved")
+            if not req or req.get("status") != "approved":
+                return False
+            if target is not None and req.get("target") and req["target"] != target:
+                return False
+            return True
 
     def get_request(self, request_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -432,6 +471,7 @@ class GovernanceController:
         )
         self._lock = threading.Lock()
         self.audit_log: list[AuditRecord] = []
+        self._anchor_hash: str = GENESIS_HASH
 
     def _record(
         self,
@@ -443,7 +483,7 @@ class GovernanceController:
         details: dict[str, Any] | None = None,
     ) -> AuditRecord:
         with self._lock:
-            prev_hash = self.audit_log[-1].record_hash if self.audit_log else GENESIS_HASH
+            prev_hash = self.audit_log[-1].record_hash if self.audit_log else self._anchor_hash
             rec = AuditRecord(
                 event_type=event_type,
                 actor=actor,
@@ -454,12 +494,15 @@ class GovernanceController:
                 prev_hash=prev_hash,
             )
             self.audit_log.append(rec)
+            if len(self.audit_log) > self.policy.max_audit_records:
+                dropped = self.audit_log.pop(0)
+                self._anchor_hash = dropped.record_hash
             return rec
 
     def verify_audit_chain(self) -> tuple[bool, str]:
         """Verifica la integridad criptográfica SHA-256 de toda la cadena de auditoría."""
         with self._lock:
-            expected_prev = GENESIS_HASH
+            expected_prev = self._anchor_hash
             for idx, record in enumerate(self.audit_log):
                 if record.prev_hash != expected_prev:
                     return False, f"Ruptura de enlace prev_hash en índice {idx} ({record.record_id})"
@@ -494,8 +537,8 @@ class GovernanceController:
             impact.value if isinstance(impact, ActionImpact) else str(impact) if impact else None
         )
 
-        step_ok, halt_reason = self.emergency_stop.record_step()
-        if not step_ok:
+        active_ok, halt_reason = self.emergency_stop.check_active()
+        if not active_ok:
             self._record(
                 event_type="emergency_stop",
                 actor=actor,
@@ -537,7 +580,10 @@ class GovernanceController:
         )
 
         if needs_approval:
-            if not self.approval_gate.is_approved(approval_request_id):
+            if not self.approval_gate.is_approved(
+                approval_request_id,
+                target=effective_target,
+            ):
                 req_id = approval_request_id or self.approval_gate.create_request(
                     action_type=normalized_impact or normalized_action,
                     target=effective_target,
@@ -566,6 +612,23 @@ class GovernanceController:
                     requires_human_approval=True,
                     approval_request_id=req_id,
                 )
+
+        step_ok, step_halt_reason = self.emergency_stop.record_step()
+        if not step_ok:
+            self._record(
+                event_type="emergency_stop",
+                actor=actor,
+                target=effective_target,
+                action=normalized_action,
+                outcome="halted",
+                details={"reason": step_halt_reason},
+            )
+            return GovernanceDecision(
+                allowed=False,
+                code="EMERGENCY_STOP",
+                reason=step_halt_reason or "Ejecución detenida por límite de pasos",
+                halt_triggered=True,
+            )
 
         self._record(
             event_type="action_authorization",
