@@ -14,7 +14,6 @@ import streamlit as st
 def sync_runtime_secrets() -> None:
     secrets_to_sync = (
         "GEMINI_API_KEY",
-        "ATOMUM_LLM_MODEL",
         "GH_TOKEN",
         "POSTGRES_DATABASE_URL",
         "UPSTASH_REDIS_REST_URL",
