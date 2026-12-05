@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Tuple
 
 import streamlit as st
 
@@ -38,14 +38,27 @@ def sync_runtime_secrets() -> None:
 sync_runtime_secrets()
 
 from config.settings import settings
-from atomum.context.service import ContextService
-from atomum.inference.service import InferenceService
-from atomum.inference.stub_inference import StubInferenceClient
-from atomum.planning.planner import CognitivePlanner
-from runner import AutonomousRunner
+
+core_import_error: Optional[BaseException] = None
+try:
+    from atomum.context.service import ContextService
+    from atomum.inference.service import InferenceService
+    from atomum.inference.stub_inference import StubInferenceClient
+    from atomum.planning.planner import CognitivePlanner
+    from runner import AutonomousRunner
+except BaseException as exc:  # Captura KeyError / _DeadlockError en recargas en caliente
+    core_import_error = exc
+    ContextService = None  # type: ignore[assignment]
+    InferenceService = None  # type: ignore[assignment]
+    StubInferenceClient = None  # type: ignore[assignment]
+    CognitivePlanner = None  # type: ignore[assignment]
+    AutonomousRunner = None  # type: ignore[assignment]
 
 
-def load_atomum_modular_core():
+def load_atomum_modular_core() -> Tuple[Any, Any, Any, Any, str]:
+    if core_import_error is not None or ContextService is None or AutonomousRunner is None:
+        return None, None, None, None, "Degraded / Reload Guard"
+
     context_svc = ContextService()
 
     api_key = (
@@ -181,6 +194,8 @@ inference, context_store, planner, auto_runner, active_mode = load_atomum_modula
 
 
 async def _safe_context_set(key: str, value: Dict[str, Any]) -> None:
+    if context_store is None:
+        return
     try:
         await context_store.set(key, value)
     except Exception:
@@ -188,6 +203,9 @@ async def _safe_context_set(key: str, value: Dict[str, Any]) -> None:
 
 
 async def execute_modular_pipeline(instruction: str) -> str:
+    if planner is None or inference is None:
+        return "⚠️ Núcleo modular temporalmente no disponible tras recarga; probá reiniciar la app si persiste."
+
     await _safe_context_set("last_instruction", {"prompt": instruction})
     plan = await planner.create_plan(instruction, {"source": "streamlit_ui"})
     model_id = settings.MODEL_NAME
@@ -230,6 +248,12 @@ st.markdown(
 """,
     unsafe_allow_html=True,
 )
+
+if core_import_error is not None:
+    st.warning(
+        f"⚠️ Aviso de carga de módulos tras recarga en caliente: `{type(core_import_error).__name__}: {core_import_error}`. "
+        "Si el ciclo de auto-mejora acabó de ejecutarse, usá **Reboot app** en Manage app si necesitás limpiar bloqueos de importación."
+    )
 
 tab_ops, tab_self_improve, tab_scanner = st.tabs(
     ["⚡ Consola Cognitiva", "🧬 Auto-Mejora & GitHub PRs", "🛡️ Escáner de Puertos TCP"]
@@ -314,18 +338,29 @@ with tab_self_improve:
 
     if trigger_evolution:
         chosen_file = custom_file.strip() if custom_file.strip() else target_file
-        with st.spinner(f"🔬 Analizando '{chosen_file}', validando AST y corriendo pytest..."):
-            try:
-                cycle_result = run_async(
-                    auto_runner.propose_improvement(
-                        target_file=chosen_file,
-                        goal=improvement_goal,
-                        open_pr=open_pr,
+        if auto_runner is None:
+            st.session_state["last_evolution_result"] = {
+                "status": "error",
+                "failed_stage": "runner_init",
+                "message": "AutonomousRunner no disponible por error de importación en recarga.",
+            }
+        else:
+            with st.spinner(f"🔬 Analizando '{chosen_file}', validando AST y corriendo pytest..."):
+                try:
+                    cycle_result = run_async(
+                        auto_runner.propose_improvement(
+                            target_file=chosen_file,
+                            goal=improvement_goal,
+                            open_pr=open_pr,
+                        )
                     )
-                )
-                st.session_state["last_evolution_result"] = cycle_result
-            except Exception as exc:
-                st.error(f"Fallo en el ciclo autónomo: {exc}")
+                    st.session_state["last_evolution_result"] = cycle_result
+                except Exception as exc:
+                    st.session_state["last_evolution_result"] = {
+                        "status": "error",
+                        "failed_stage": "runner_execution",
+                        "message": str(exc),
+                    }
 
     if "last_evolution_result" in st.session_state:
         res = st.session_state["last_evolution_result"]
@@ -377,25 +412,30 @@ with tab_scanner:
 st.markdown("---")
 
 with st.expander("🩺 Telemetría y Salud del Plano de Gobernanza (SOC v5.0)"):
-    chain_ok, chain_msg = auto_runner.governance.verify_audit_chain()
-    col_h1, col_h2, col_h3 = st.columns(3)
-    with col_h1:
-        st.metric("Motor LLM", settings.MODEL_NAME)
-        if hasattr(inference, "health_check"):
-            st.json(inference.health_check())
-    with col_h2:
-        st.metric("Cadena Auditoría SHA-256", "Íntegra" if chain_ok else "Comprometida")
-        st.caption(chain_msg)
-    with col_h3:
-        stop_status = auto_runner.governance.emergency_stop.status()
-        st.metric("EmergencyStop", "ACTIVO" if stop_status.get("halted") else "Armado (OK)")
-        if not stop_status.get("halted"):
-            if st.button("🛑 Activar Kill-Switch Manual"):
-                auto_runner.governance.emergency_stop.trigger("Activado manualmente desde UI")
-                st.rerun()
-        else:
-            if st.button("♻️ Rearmar EmergencyStop"):
-                auto_runner.governance.emergency_stop.reset()
-                st.rerun()
+    if auto_runner is not None and getattr(auto_runner, "governance", None) is not None:
+        chain_ok, chain_msg = auto_runner.governance.verify_audit_chain()
+        col_h1, col_h2, col_h3 = st.columns(3)
+        with col_h1:
+            st.metric("Motor LLM", settings.MODEL_NAME)
+            if inference is not None and hasattr(inference, "health_check"):
+                st.json(inference.health_check())
+        with col_h2:
+            st.metric("Cadena Auditoría SHA-256", "Íntegra" if chain_ok else "Comprometida")
+            st.caption(chain_msg)
+        with col_h3:
+            stop_obj = auto_runner.governance.emergency_stop
+            stop_status = stop_obj.status() if hasattr(stop_obj, "status") else {"halted": bool(getattr(stop_obj, "halted", False))}
+            is_halted = bool(stop_status.get("halted"))
+            st.metric("EmergencyStop", "ACTIVO" if is_halted else "Armado (OK)")
+            if not is_halted:
+                if st.button("🛑 Activar Kill-Switch Manual"):
+                    stop_obj.trigger("Activado manualmente desde UI")
+                    st.rerun()
+            else:
+                if st.button("♻️ Rearmar EmergencyStop"):
+                    stop_obj.reset()
+                    st.rerun()
+    else:
+        st.info("Plano de gobernanza en espera de inicialización limpia del núcleo.")
 
 st.markdown(f"🧬 *ATOMUM Autonomous SOC v5.0 | Motor Activo: {active_mode}*")
