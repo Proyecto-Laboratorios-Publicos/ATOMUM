@@ -1,9 +1,27 @@
 from __future__ import annotations
 
 import os
-from typing import Optional
+from typing import Any, Optional
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _extract_from_secrets(secrets_obj: Any, key: str) -> Optional[str]:
+    """Busca una clave tanto en la raíz de st.secrets como dentro de secciones TOML."""
+    try:
+        if key in secrets_obj and secrets_obj[key] is not None:
+            val = str(secrets_obj[key]).strip()
+            if val:
+                return val
+        for section_key in secrets_obj:
+            section = secrets_obj[section_key]
+            if isinstance(section, dict) and key in section and section[key] is not None:
+                val = str(section[key]).strip()
+                if val:
+                    return val
+    except Exception:
+        pass
+    return None
 
 
 def _sync_streamlit_secrets() -> None:
@@ -20,10 +38,10 @@ def _sync_streamlit_secrets() -> None:
         import streamlit as st
 
         for k in keys:
-            if not os.getenv(k) and k in st.secrets:
-                val = st.secrets[k]
-                if val is not None and str(val).strip():
-                    os.environ[k] = str(val).strip()
+            if not os.getenv(k):
+                val = _extract_from_secrets(st.secrets, k)
+                if val:
+                    os.environ[k] = val
     except Exception:
         pass
 
@@ -68,14 +86,14 @@ class Settings(BaseSettings):
         description="Límite máximo de tokens por respuesta",
     )
 
-    # Configuración de base de datos en la nube (Redis)
+    # Configuración de base de datos en la nube (Upstash Redis REST)
     UPSTASH_REDIS_REST_URL: Optional[str] = Field(
         default=None,
-        description="Endpoint de la base de datos Redis",
+        description="Endpoint REST de la base de datos Redis",
     )
-    UPSTASH_REDIS_REST_TOKEN: Optional[SecretStr] = Field(
+    UPSTASH_REDIS_REST_TOKEN: Optional[str] = Field(
         default=None,
-        description="Token de autenticación para Redis",
+        description="Token REST plano requerido por ContextService en el header Bearer",
     )
 
     # Configuración de base de datos PostgreSQL
@@ -95,7 +113,7 @@ class Settings(BaseSettings):
     @classmethod
     def normalize_empty_strings(cls, v: object) -> object:
         if isinstance(v, str):
-            stripped = v.strip()
+            stripped = v.strip().strip('"').strip("'")
             return stripped if stripped else None
         return v
 
