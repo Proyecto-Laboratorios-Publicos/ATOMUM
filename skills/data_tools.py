@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Union
 
@@ -8,6 +10,9 @@ from core.governance import ActionImpact, GovernanceController
 from core.guardrails import enforce_policy
 
 __all__ = ["DataTools"]
+
+logger = logging.getLogger("atomum.skills.data")
+DEFAULT_MAX_JSON_BYTES = 5 * 1024 * 1024  # 5 MB
 
 
 class DataTools:
@@ -23,10 +28,12 @@ class DataTools:
         self,
         governance: Optional[GovernanceController] = None,
         actor_name: str = "DataTools",
+        max_file_bytes: int = DEFAULT_MAX_JSON_BYTES,
     ) -> None:
         """Inicializa la clase mostrando un mensaje informativo."""
         self.governance: Optional[GovernanceController] = governance
         self.actor_name: str = actor_name
+        self.max_file_bytes: int = max_file_bytes
         print("📊 [Skills: Data] Herramientas de procesamiento de datos inicializadas.")
 
     @enforce_policy(impact=ActionImpact.READ_ONLY, action_name="read_json_file")
@@ -45,25 +52,40 @@ class DataTools:
         path: Path = Path(file_path)
 
         if not path.is_file():
-            print(f"❌ [Skills: Data Error] El archivo '{file_path}' no existe.")
+            msg = f"❌ [Skills: Data Error] El archivo '{file_path}' no existe."
+            print(msg)
+            logger.warning(msg)
             return None
 
         try:
+            file_size = path.stat().st_size
+            if file_size > self.max_file_bytes:
+                msg = (
+                    f"❌ [Skills: Data Error] El archivo '{file_path}' excede el límite "
+                    f"permitido ({file_size} > {self.max_file_bytes} bytes)."
+                )
+                print(msg)
+                logger.warning(msg)
+                return None
+
             with path.open("r", encoding="utf-8") as f:
                 data: Any = json.load(f)
             if not isinstance(data, dict):
-                print(
-                    f"❌ [Skills: Data Error] El JSON en '{file_path}' no contiene un objeto raíz (dict)."
-                )
+                msg = f"❌ [Skills: Data Error] El JSON en '{file_path}' no contiene un objeto raíz (dict)."
+                print(msg)
+                logger.warning(msg)
                 return None
             print(f"✅ [Skills: Data] Archivo JSON leído con éxito: '{file_path}'")
             return data
         except json.JSONDecodeError as jde:
             print(f"❌ [Skills: Data Error] No se pudo parsear el JSON: {jde}")
+            logger.error("JSONDecodeError leyendo %s: %s", file_path, jde)
         except OSError as ose:
             print(f"❌ [Skills: Data Error] Error al abrir/leer el archivo: {ose}")
+            logger.error("OSError leyendo %s: %s", file_path, ose)
         except Exception as e:
             print(f"❌ [Skills: Data Error] Error inesperado: {e}")
+            logger.exception("Error inesperado leyendo %s", file_path)
 
         return None
 
@@ -76,13 +98,26 @@ class DataTools:
 
         Returns:
             Un diccionario con ``total_records``, ``sample_records`` y
-            ``numeric_stats`` (si hay valores numéricos).
+            ``numeric_stats`` / ``status_counts`` cuando correspondan.
         """
         items: List[Any] = list(data_list) if data_list is not None else []
         total_items: int = len(items)
         numeric_values: List[float] = [
-            float(x) for x in items if isinstance(x, (int, float)) and not isinstance(x, bool)
+            float(x)
+            for x in items
+            if isinstance(x, (int, float))
+            and not isinstance(x, bool)
+            and math.isfinite(float(x))
         ]
+
+        status_counts: Dict[str, int] = {}
+        for item in items:
+            if isinstance(item, dict):
+                raw_status = item.get("status") or item.get("severity")
+                if raw_status is not None:
+                    key = str(raw_status).strip().lower()
+                    if key:
+                        status_counts[key] = status_counts.get(key, 0) + 1
 
         summary: Dict[str, Any] = {
             "total_records": total_items,
@@ -94,6 +129,8 @@ class DataTools:
                 "max": max(numeric_values),
                 "avg": round(sum(numeric_values) / len(numeric_values), 4),
             }
+        if status_counts:
+            summary["status_counts"] = status_counts
 
         print(f"📈 [Skills: Data] Resumen generado para {total_items} registros.")
         return summary
