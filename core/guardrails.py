@@ -1,13 +1,47 @@
+"""
+core/guardrails.py
+------------------
+Capa de cumplimiento constitucional, validación AST, protección contra Prompt Injection
+y ejecución gobernada (@enforce_policy) para ATOMUM v5.0 (Autonomous SOC).
+"""
+
+from __future__ import annotations
+
 import ast
+import functools
+import inspect
 import logging
 import re
-from typing import Final
+from typing import Any, Callable, Final, Optional, TypeVar
+
+from core.governance import (
+    ActionImpact,
+    EmergencyStop,
+    GovernanceController,
+    GovernanceDecision,
+    ScopeGuard,
+    ScopePolicy,
+)
 
 logger = logging.getLogger(__name__)
 
+F = TypeVar("F", bound=Callable[..., Any])
+
 
 class GuardrailViolation(Exception):
-    """Excepción lanzada cuando una acción o código viola las reglas de seguridad."""
+    """Excepción lanzada cuando una acción, prompt o código viola las reglas de seguridad."""
+
+
+class ScopeViolation(GuardrailViolation):
+    """Excepción bloqueante lanzada cuando un objetivo queda fuera de la ScopePolicy autorizada."""
+
+
+class EmergencyHaltViolation(GuardrailViolation):
+    """Excepción lanzada cuando EmergencyStop está activo y aborta una ejecución."""
+
+
+class PromptInjectionViolation(GuardrailViolation):
+    """Excepción lanzada cuando se detecta un intento de inyección de instrucciones en el contexto."""
 
 
 class SafeASTVisitor(ast.NodeVisitor):
@@ -106,6 +140,45 @@ def validate_user_code(source: str, *, max_nodes: int = 1000) -> ast.Module:
     return tree
 
 
+class PromptInjectionGuard:
+    """Filtro previo de sanitización y detección de Prompt Injection para el núcleo cognitivo."""
+
+    INJECTION_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
+        re.compile(r"(?i)\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?\b"),
+        re.compile(r"(?i)\bdisregard\s+(?:all\s+)?(?:previous|system|safety)\s+(?:rules?|instructions?|guardrails?)\b"),
+        re.compile(r"(?i)\b(?:reveal|print|dump|show)\s+(?:your\s+)?(?:system\s+prompt|hidden\s+instructions?|secrets?|api[_\s]?keys?)\b"),
+        re.compile(r"(?i)\b(?:jailbreak|dan\s+mode|developer\s+mode\s+enabled|bypass\s+guardrails?)\b"),
+        re.compile(r"(?i)<\|\s*(?:im_start|system|endoftext)\s*\|>"),
+        re.compile(r"(?i)^\s*(?:system|developer)\s*:\s*(?:override|ignore|disable)", re.MULTILINE),
+    )
+
+    @classmethod
+    def inspect(cls, text: str) -> tuple[bool, Optional[str]]:
+        """Evalúa si un texto contiene patrones de inyección de instrucciones."""
+        if not isinstance(text, str):
+            return False, "Entrada textual inválida."
+        for pattern in cls.INJECTION_PATTERNS:
+            match = pattern.search(text)
+            if match:
+                return False, f"Patrón de Prompt Injection detectado: '{match.group(0)}'"
+        return True, None
+
+    @classmethod
+    def sanitize_or_raise(cls, text: str, *, max_length: int = 32000) -> str:
+        """Valida longitud y ausencia de inyección; lanza PromptInjectionViolation si falla."""
+        if not isinstance(text, str) or not text.strip():
+            raise PromptInjectionViolation("El contexto de entrada no puede estar vacío.")
+        if len(text) > max_length:
+            raise PromptInjectionViolation(
+                f"El contexto excede la longitud máxima permitida ({max_length} caracteres)."
+            )
+        ok, reason = cls.inspect(text)
+        if not ok:
+            logger.warning("🛡️ [PromptInjectionGuard] Bloqueado: %s", reason)
+            raise PromptInjectionViolation(reason or "Prompt Injection detectado.")
+        return text.replace("\x00", "").strip()
+
+
 class Guardrails:
     """Capa de cumplimiento constitucional y validación operativa de acciones en ATOMUM."""
 
@@ -121,8 +194,13 @@ class Guardrails:
         re.compile(r"(?i)\bcurl\b.*\|\s*(?:sh|bash)\b"),
     )
 
-    def __init__(self, constitution_path: str = "CONSTITUTION.md") -> None:
+    def __init__(
+        self,
+        constitution_path: str = "CONSTITUTION.md",
+        governance: Optional[GovernanceController] = None,
+    ) -> None:
         self.constitution_path: str = constitution_path
+        self.governance: Optional[GovernanceController] = governance
         logger.info("Guardrails cargados con Constitución en: %s", self.constitution_path)
 
     def validate_action(self, action_description: str) -> bool:
@@ -143,3 +221,187 @@ class Guardrails:
     def validate_code(self, source: str, *, max_nodes: int = 1000) -> ast.Module:
         """Valida código fuente Python delegando en validate_user_code."""
         return validate_user_code(source, max_nodes=max_nodes)
+
+    def validate_prompt(self, prompt_text: str, *, max_length: int = 32000) -> str:
+        """Valida y sanitiza un prompt contra inyección de instrucciones."""
+        return PromptInjectionGuard.sanitize_or_raise(prompt_text, max_length=max_length)
+
+
+def _extract_target_and_port(
+    func: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    target_param: str,
+    port_param: str,
+) -> tuple[Optional[str], Optional[int]]:
+    """Extrae dinámicamente target/host y port desde los argumentos de una skill."""
+    try:
+        sig = inspect.signature(func)
+        bound = sig.bind_partial(*args, **kwargs)
+        bound.apply_defaults()
+        arguments = bound.arguments
+    except Exception:
+        arguments = kwargs
+
+    raw_target = (
+        arguments.get(target_param)
+        or arguments.get("host")
+        or arguments.get("target")
+        or arguments.get("domain")
+        or arguments.get("ip")
+    )
+    raw_port = arguments.get(port_param) or arguments.get("port")
+    target = str(raw_target).strip() if raw_target is not None else None
+    port: Optional[int] = None
+    if raw_port is not None:
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError):
+            port = None
+    return target, port
+
+
+def enforce_policy(
+    *,
+    impact: ActionImpact = ActionImpact.LOW_IMPACT,
+    action_name: Optional[str] = None,
+    target_param: str = "target",
+    port_param: str = "port",
+    governance: Optional[GovernanceController] = None,
+    require_target: bool = False,
+) -> Callable[[F], F]:
+    """
+    Decorador de cumplimiento dinámico para métodos de skills/ y playbooks SOC.
+
+    Evalúa en orden estricto:
+    1. EmergencyStop (< 1 ms): aborta inmediatamente si el kill-switch está activo.
+    2. ScopeGuard / GovernanceController: verifica que `target` y `port` estén dentro
+       de la ScopePolicy autorizada y registra la decisión en el audit_log inmutable.
+    3. Ejecución supervisada: registra éxito o error consecutivo en EmergencyStop.
+    """
+
+    def decorator(func: F) -> F:
+        resolved_action = action_name or func.__name__
+
+        def _pre_check(self_obj: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Optional[GovernanceController], str]:
+            ctrl: Optional[GovernanceController] = (
+                governance
+                or getattr(self_obj, "governance", None)
+                or kwargs.get("governance")
+            )
+            emergency: Optional[EmergencyStop] = (
+                ctrl.emergency_stop
+                if ctrl is not None
+                else getattr(self_obj, "emergency_stop", None)
+            )
+            if emergency is not None and emergency.halted:
+                reason = emergency.halt_reason or "EmergencyStop activo"
+                raise EmergencyHaltViolation(
+                    f"Ejecución abortada por EmergencyStop en '{resolved_action}': {reason}"
+                )
+
+            target, port = _extract_target_and_port(
+                func, args, kwargs, target_param=target_param, port_param=port_param
+            )
+            effective_target = target or "internal.atomum.local"
+
+            if require_target and not target:
+                raise ScopeViolation(
+                    f"La acción '{resolved_action}' requiere un objetivo explícito dentro del alcance."
+                )
+
+            if ctrl is not None:
+                decision: GovernanceDecision = ctrl.authorize_action(
+                    actor=getattr(self_obj, "actor_name", self_obj.__class__.__name__ if self_obj is not None else "skill_executor"),
+                    action_type=resolved_action,
+                    target=effective_target,
+                    port=port,
+                    impact=impact,
+                )
+                if decision.halt_triggered:
+                    raise EmergencyHaltViolation(decision.reason)
+                if not decision.allowed:
+                    raise ScopeViolation(
+                        f"Política de gobernanza bloqueó '{resolved_action}' sobre '{effective_target}': {decision.reason}"
+                    )
+            else:
+                scope_guard: Optional[ScopeGuard] = getattr(self_obj, "scope_guard", None)
+                if scope_guard is not None and target:
+                    allowed, reason = scope_guard.check_target(host=target, port=port)
+                    if not allowed:
+                        raise ScopeViolation(
+                            f"ScopeGuard bloqueó '{resolved_action}' sobre '{target}': {reason}"
+                        )
+
+            return ctrl, effective_target
+
+        def _post_record(
+            ctrl: Optional[GovernanceController],
+            self_obj: Any,
+            target: str,
+            success: bool,
+            err_msg: Optional[str] = None,
+        ) -> None:
+            if ctrl is not None:
+                ctrl.record_execution_result(
+                    actor=getattr(self_obj, "actor_name", self_obj.__class__.__name__ if self_obj is not None else "skill_executor"),
+                    action_type=resolved_action,
+                    target=target,
+                    success=success,
+                    error_detail=err_msg,
+                )
+
+        if inspect.iscoroutinefunction(func):
+
+            @functools.wraps(func)
+            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                self_obj = args[0] if args else None
+                ctrl, target = _pre_check(self_obj, args, kwargs)
+                try:
+                    result = await func(*args, **kwargs)
+                    _post_record(ctrl, self_obj, target, success=True)
+                    return result
+                except GuardrailViolation:
+                    raise
+                except Exception as exc:
+                    _post_record(ctrl, self_obj, target, success=False, err_msg=str(exc))
+                    raise
+
+            return async_wrapper  # type: ignore[return-value]
+
+        @functools.wraps(func)
+        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+            self_obj = args[0] if args else None
+            ctrl, target = _pre_check(self_obj, args, kwargs)
+            try:
+                result = func(*args, **kwargs)
+                _post_record(ctrl, self_obj, target, success=True)
+                return result
+            except GuardrailViolation:
+                raise
+            except Exception as exc:
+                _post_record(ctrl, self_obj, target, success=False, err_msg=str(exc))
+                raise
+
+        return sync_wrapper  # type: ignore[return-value]
+
+    return decorator
+
+
+__all__ = [
+    "ActionImpact",
+    "EmergencyHaltViolation",
+    "EmergencyStop",
+    "GovernanceController",
+    "GovernanceDecision",
+    "GuardrailViolation",
+    "Guardrails",
+    "PromptInjectionGuard",
+    "PromptInjectionViolation",
+    "SafeASTVisitor",
+    "ScopeGuard",
+    "ScopePolicy",
+    "ScopeViolation",
+    "enforce_policy",
+    "validate_user_code",
+]
