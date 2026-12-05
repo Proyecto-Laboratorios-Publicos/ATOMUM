@@ -1,7 +1,10 @@
 """
-ATOMUM: Centro de Control Autónomo
-Panel principal unificado con Consola Cognitiva, Ciclo de Auto-Mejora y Escáner de Puertos TCP.
+ATOMUM: Centro de Control Autónomo (v5.0)
+Panel principal unificado con Consola Cognitiva, Ciclo de Auto-Mejora Gobernado
+y Escáner de Puertos TCP con Telemetría CBOM.
 """
+
+from __future__ import annotations
 
 import asyncio
 import os
@@ -17,6 +20,7 @@ def sync_runtime_secrets() -> None:
         "POSTGRES_DATABASE_URL",
         "UPSTASH_REDIS_REST_URL",
         "UPSTASH_REDIS_REST_TOKEN",
+        "ATOMUM_ENC_KEY",
     )
     for secret_key in secrets_to_sync:
         val = ""
@@ -221,7 +225,7 @@ st.markdown(
     """
 <div class="card">
     <h1 style="color:var(--accent);margin-top:0;">🤖 ATOMUM: Centro de Control Autónomo</h1>
-    <p>Panel de operaciones en tiempo real. Envía directivas técnicas, gestiona el ciclo de auto-mejora o audita redes con el escáner asíncrono.</p>
+    <p>Panel de operaciones SOC Autónomo v5.0. Envía directivas técnicas, gestiona el ciclo de auto-mejora gobernado o audita redes con telemetría CBOM.</p>
 </div>
 """,
     unsafe_allow_html=True,
@@ -277,7 +281,7 @@ with tab_self_improve:
         f"""
     <div class="card">
         <h3 style="color:var(--accent);margin-top:0;">🧬 Ciclo Autónomo de Propuestas de Código</h3>
-        <p>ATOMUM analiza un módulo del repositorio, valida sintaxis AST, ejecuta <code>pytest tests/unit</code> y abre un Pull Request en rama aislada.</p>
+        <p>ATOMUM analiza un módulo del repositorio, valida sintaxis AST, ejecuta <code>pytest tests/unit</code>, genera un diff verificable y abre un Pull Request en rama aislada.</p>
         <p>Estado <code>GH_TOKEN</code>: <strong>{"🟢 Configurado" if gh_configured else "🔴 No detectado"}</strong></p>
     </div>
     """,
@@ -327,14 +331,27 @@ with tab_self_improve:
         res = st.session_state["last_evolution_result"]
         status = res.get("status")
         if status == "pr_opened":
-            pr_url = res.get("pr", {}).get("pr_url", "")
+            pr_info = res.get("pr") or {}
+            pr_url = pr_info.get("pr_url") or pr_info.get("html_url") or ""
             st.success(f"🎉 Pull Request abierto con éxito: {pr_url}")
         elif status == "staged_local":
             st.info("✅ Parche validado con AST y Pytest en entorno local (PR omitido por configuración).")
+        elif status == "noop":
+            st.info(f"ℹ️ {res.get('message', 'Sin cambios requeridos.')}")
         elif status in ("reverted", "blocked", "error", "committed_local"):
             stage_label = f" en etapa `{res['failed_stage']}`" if res.get("failed_stage") else ""
             st.warning(f"⚠️ Ciclo detenido ({status}){stage_label}: {res.get('message')}")
-        st.json(res)
+
+        if res.get("diff"):
+            with st.expander("🔍 Ver Diff Unificado propuesto por ATOMUM", expanded=True):
+                st.code(res["diff"], language="diff")
+
+        if res.get("candidate_code"):
+            with st.expander("📄 Ver Código Completo Candidato"):
+                st.code(res["candidate_code"], language="python")
+
+        with st.expander("🧾 Diagnóstico Técnico Completo (JSON)"):
+            st.json(res)
 
     st.markdown("---")
 
@@ -358,4 +375,27 @@ with tab_scanner:
         st.info("💡 Consejo: Asegurate de que los archivos `utils.py`, `core.py` y `ui.py` estén subidos dentro de la carpeta `security/port_scanner/` en GitHub.")
 
 st.markdown("---")
-st.markdown(f"🧬 *ATOMUM Modular Core v2.0 | Motor Activo: {active_mode}*")
+
+with st.expander("🩺 Telemetría y Salud del Plano de Gobernanza (SOC v5.0)"):
+    chain_ok, chain_msg = auto_runner.governance.verify_audit_chain()
+    col_h1, col_h2, col_h3 = st.columns(3)
+    with col_h1:
+        st.metric("Motor LLM", settings.MODEL_NAME)
+        if hasattr(inference, "health_check"):
+            st.json(inference.health_check())
+    with col_h2:
+        st.metric("Cadena Auditoría SHA-256", "Íntegra" if chain_ok else "Comprometida")
+        st.caption(chain_msg)
+    with col_h3:
+        stop_status = auto_runner.governance.emergency_stop.status()
+        st.metric("EmergencyStop", "ACTIVO" if stop_status.get("halted") else "Armado (OK)")
+        if not stop_status.get("halted"):
+            if st.button("🛑 Activar Kill-Switch Manual"):
+                auto_runner.governance.emergency_stop.trigger("Activado manualmente desde UI")
+                st.rerun()
+        else:
+            if st.button("♻️ Rearmar EmergencyStop"):
+                auto_runner.governance.emergency_stop.reset()
+                st.rerun()
+
+st.markdown(f"🧬 *ATOMUM Autonomous SOC v5.0 | Motor Activo: {active_mode}*")
