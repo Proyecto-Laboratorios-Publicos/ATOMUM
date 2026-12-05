@@ -2,11 +2,17 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, List, TypedDict
+from typing import Any, Dict, List, Optional, TypedDict
 
 from atomum.interfaces.inference import InferenceEngine
 from atomum.interfaces.planning import Planner
 from config.settings import settings
+
+try:
+    from core.guardrails import PromptInjectionGuard, PromptInjectionViolation
+except Exception:
+    PromptInjectionGuard = None  # type: ignore[assignment]
+    PromptInjectionViolation = ValueError  # type: ignore[assignment]
 
 
 class Step(TypedDict, total=False):
@@ -15,6 +21,8 @@ class Step(TypedDict, total=False):
     step: int
     action: str
     details: Any
+    impact: str
+    requires_approval: bool
 
 
 class PlanGenerationError(Exception):
@@ -27,26 +35,65 @@ class PlanGenerationError(Exception):
 
 class CognitivePlanner(Planner):
     """
-    Implementación de :class:`atomum.interfaces.planning.Planner` que delega
-    la generación de planes a un motor de inferencia LLM.
+    Implementación v5.0 de :class:`atomum.interfaces.planning.Planner` que delega
+    la generación de planes a un motor de inferencia LLM con sanitización de entrada
+    y extracción resiliente de pasos estructurados.
 
     Parameters
     ----------
     inference_engine: InferenceEngine
         Instancia del motor de inferencia desacoplado que ejecuta peticiones
         contra el modelo LLM.
-
-    Notes
-    -----
-    La clase es completamente asíncrona; el método :meth:`create_plan` debe
-    invocarse dentro de un bucle de eventos ``asyncio``.
+    enable_prompt_guard: bool, optional
+        Activa la verificación previa contra prompt injection sobre ``goal``.
     """
 
-    def __init__(self, inference_engine: InferenceEngine) -> None:
+    def __init__(
+        self,
+        inference_engine: InferenceEngine,
+        *,
+        enable_prompt_guard: bool = True,
+    ) -> None:
         self.inference_engine = inference_engine
+        self.enable_prompt_guard = enable_prompt_guard
 
     @staticmethod
-    def _extract_steps_from_content(raw_content: Any) -> List[Step]:
+    def _coerce_step_number(raw_step: Any, fallback_idx: int) -> int:
+        if isinstance(raw_step, bool) or raw_step is None:
+            return fallback_idx
+        try:
+            return int(float(str(raw_step).strip()))
+        except (TypeError, ValueError):
+            return fallback_idx
+
+    @classmethod
+    def _parse_json_candidates(cls, text: str) -> Optional[Any]:
+        """Intenta parsear JSON puro, bloques ```json``` embebidos o arreglos [...] en texto mixto."""
+        candidates: List[str] = []
+        stripped = text.strip()
+        if stripped:
+            candidates.append(stripped)
+
+        fenced_blocks = re.findall(
+            r"```(?:json)?\s*\n?(.*?)\n?\s*```",
+            stripped,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        candidates.extend(block.strip() for block in fenced_blocks if block.strip())
+
+        bracket_match = re.search(r"(\[[\s\S]*\]|\{[\s\S]*\})", stripped)
+        if bracket_match:
+            candidates.append(bracket_match.group(1).strip())
+
+        for candidate in candidates:
+            try:
+                return json.loads(candidate)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
+        return None
+
+    @classmethod
+    def _extract_steps_from_content(cls, raw_content: Any) -> List[Step]:
         """Intenta extraer pasos estructurados desde JSON o bloques Markdown;
         si es texto plano, encapsula el contenido en un paso único compatible.
         """
@@ -54,30 +101,28 @@ class CognitivePlanner(Planner):
             steps: List[Step] = []
             for idx, item in enumerate(raw_content, start=1):
                 if isinstance(item, dict):
-                    steps.append(
-                        Step(
-                            step=int(item.get("step", idx)),
-                            action=str(item.get("action", f"step_{idx}")),
-                            details=item.get("details", item),
-                        )
+                    step_obj: Step = Step(
+                        step=cls._coerce_step_number(item.get("step"), idx),
+                        action=str(item.get("action") or f"step_{idx}"),
+                        details=item.get("details", item),
                     )
+                    if "impact" in item and item["impact"] is not None:
+                        step_obj["impact"] = str(item["impact"])
+                    if "requires_approval" in item:
+                        step_obj["requires_approval"] = bool(item["requires_approval"])
+                    steps.append(step_obj)
                 else:
                     steps.append(Step(step=idx, action=f"step_{idx}", details=str(item)))
             return steps
 
         text = str(raw_content).strip()
-        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
-
-        try:
-            parsed = json.loads(cleaned)
-            if isinstance(parsed, list) and parsed:
-                return CognitivePlanner._extract_steps_from_content(parsed)
-            if isinstance(parsed, dict):
-                nested = parsed.get("steps") or parsed.get("plan")
-                if isinstance(nested, list) and nested:
-                    return CognitivePlanner._extract_steps_from_content(nested)
-        except (json.JSONDecodeError, TypeError, ValueError):
-            pass
+        parsed = cls._parse_json_candidates(text)
+        if isinstance(parsed, list) and parsed:
+            return cls._extract_steps_from_content(parsed)
+        if isinstance(parsed, dict):
+            nested = parsed.get("steps") or parsed.get("plan")
+            if isinstance(nested, list) and nested:
+                return cls._extract_steps_from_content(nested)
 
         return [Step(step=1, action="parse_goal", details=raw_content)]
 
@@ -101,21 +146,31 @@ class CognitivePlanner(Planner):
         Raises
         ------
         PlanGenerationError
-            Si la llamada al motor de inferencia falla o la respuesta no contiene
-            los datos esperados.
+            Si la llamada al motor de inferencia falla, se detecta una inyección
+            de instrucciones o la respuesta no contiene los datos esperados.
         """
         if not goal or not str(goal).strip():
             raise PlanGenerationError("El objetivo (goal) para generar el plan no puede estar vacío.")
 
+        clean_goal = str(goal).strip()
+        if self.enable_prompt_guard and PromptInjectionGuard is not None:
+            try:
+                clean_goal = PromptInjectionGuard.sanitize_or_raise(clean_goal)
+            except PromptInjectionViolation as sec_exc:
+                raise PlanGenerationError(
+                    f"Objetivo bloqueado por política de seguridad: {sec_exc}",
+                    cause=sec_exc,
+                ) from sec_exc
+
         context_str = ""
         if context:
             try:
-                context_str = f"\nContexto operativo: {json.dumps(context, ensure_ascii=False)}"
+                context_str = f"\nContexto operativo: {json.dumps(context, ensure_ascii=False, default=str)}"
             except TypeError:
                 context_str = f"\nContexto operativo: {context!r}"
 
         prompt: str = (
-            f"Dado el objetivo: '{goal}', desglosa un plan de pasos secuenciales "
+            f"Dado el objetivo: '{clean_goal}', desglosa un plan de pasos secuenciales "
             f"en formato JSON (lista de objetos con 'step', 'action' y 'details').{context_str}"
         )
         payload: Dict[str, Any] = {
@@ -149,7 +204,11 @@ class CognitivePlanner(Planner):
             or response.get("summary")
         )
 
-        if status in ("success", "ok", "partial", "success_adapted") and content is not None and str(content).strip() != "":
+        if (
+            status in ("success", "ok", "partial", "success_adapted")
+            and content is not None
+            and str(content).strip() != ""
+        ):
             return self._extract_steps_from_content(content)
 
         error_detail: str = (
