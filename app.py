@@ -14,10 +14,12 @@ from atomum.inference.service import InferenceService
 from atomum.inference.stub_inference import StubInferenceClient
 from atomum.planning.planner import CognitivePlanner
 from runner import AutonomousRunner
+from config.settings import settings
+
 
 def sync_runtime_secrets() -> None:
     """Sincroniza secretos de Streamlit Cloud hacia variables de entorno del proceso."""
-    for secret_key in ("GEMINI_API_KEY", "ATOMUM_LLM_MODEL", "GH_TOKEN", "UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"):
+    for secret_key in ("GEMINI_API_KEY", "ATOMUM_LLM_MODEL", "GH_TOKEN", "POSTGRES_DATABASE_URL", "UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"):
         val = os.getenv(secret_key, "")
         if not val:
             try:
@@ -50,8 +52,6 @@ def load_atomum_modular_core():
     auto_runner = AutonomousRunner()
 
     return inference_engine, context_svc, planner, auto_runner, mode
-
-from config.settings import settings
 
 # Importación robusta del escáner de puertos con manejo de excepciones detallado
 scanner_available = False
@@ -323,10 +323,10 @@ with tab_self_improve:
 
     if pr_guard_ui_available and render_protected_pr_section is not None:
         pr_client = None
-        if GitHubPRClient is not None and settings.GH_TOKEN:
+        if GitHubPRClient is not None and settings.GH_TOKEN.get_secret_value:
             pr_client = GitHubPRClient()
         else:
-            if not settings.GH_TOKEN:
+            if not settings.GH_TOKEN.get_secret_value:
                 st.warning("⚠️ No se detectó `GH_TOKEN`: PR Guard operará en modo simulación (`_DryRunPullRequestClient`).")
             pr_client = _DryRunPullRequestClient()
         render_protected_pr_section(pr_client=pr_client)
