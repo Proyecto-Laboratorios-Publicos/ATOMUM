@@ -2,10 +2,19 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+import ssl
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from core.governance import (
+    ActionImpact,
+    EmergencyStop,
+    GovernanceController,
+    ScopeGuard,
+)
+from core.guardrails import EmergencyHaltViolation, ScopeViolation
 from security.cve_cbom import (
     CBOMAnalyzer,
+    CBOMAsset,
     OfflineCPERepository,
     enrich_service_finding,
 )
@@ -34,6 +43,8 @@ COMMON_SERVICE_MAP = {
     8443: "HTTPS-Alt",
     27017: "MongoDB",
 }
+
+TLS_PORTS = {443, 8443}
 
 
 def _find_cpe_database() -> Optional[Path]:
@@ -114,7 +125,7 @@ def _check_known_vulnerabilities(port: int, banner: Optional[str]) -> str:
 
 
 class PortScanner:
-    """Escáner TCP asíncrono con banner grabbing y correlación opcional CPE/CVE."""
+    """Escáner TCP asíncrono v5.0 con gobernanza de alcance, banner grabbing y correlación CPE/CBOM."""
 
     def __init__(
         self,
@@ -124,6 +135,9 @@ class PortScanner:
         on_open: Optional[Callable[[BannerResult], None]] = None,
         on_close: Optional[Callable[[PortResult], None]] = None,
         cpe_db_path: Optional[str | Path] = None,
+        governance: Optional[GovernanceController] = None,
+        scope_guard: Optional[ScopeGuard] = None,
+        emergency_stop: Optional[EmergencyStop] = None,
     ) -> None:
         self.concurrency = max(1, concurrency)
         self.timeout = max(0.2, timeout)
@@ -131,8 +145,16 @@ class PortScanner:
         self.on_open = on_open
         self.on_close = on_close
         self.semaphore = asyncio.Semaphore(self.concurrency)
+        self.governance: Optional[GovernanceController] = governance
+        self.scope_guard: Optional[ScopeGuard] = (
+            scope_guard or (governance.scope_guard if governance is not None else None)
+        )
+        self.emergency_stop: Optional[EmergencyStop] = (
+            emergency_stop or (governance.emergency_stop if governance is not None else None)
+        )
         self._crypto_analyzer = CBOMAnalyzer()
         self._cpe_repo: Optional[OfflineCPERepository] = self._load_cpe_repo(cpe_db_path)
+        self.last_cbom_assets: List[CBOMAsset] = []
 
     def _load_cpe_repo(self, cpe_db_path: Optional[str | Path]) -> Optional[OfflineCPERepository]:
         target_path = Path(cpe_db_path) if cpe_db_path else _find_cpe_database()
@@ -142,6 +164,59 @@ class PortScanner:
             return OfflineCPERepository.from_json_file(target_path)
         except Exception:
             return None
+
+    def _check_governance(self, host: str, port: Optional[int] = None) -> None:
+        if self.emergency_stop is not None and self.emergency_stop.halted:
+            raise EmergencyHaltViolation(
+                self.emergency_stop.halt_reason or "Escaneo abortado por EmergencyStop activo"
+            )
+        if self.governance is not None:
+            decision = self.governance.authorize_action(
+                actor="PortScanner",
+                action_type=ActionImpact.ACTIVE_PROBE,
+                target=host,
+                port=port,
+                impact=ActionImpact.ACTIVE_PROBE,
+            )
+            if decision.halt_triggered:
+                raise EmergencyHaltViolation(decision.reason)
+            if not decision.allowed:
+                raise ScopeViolation(decision.reason)
+        elif self.scope_guard is not None:
+            allowed, reason = self.scope_guard.check_target(host=host, port=port)
+            if not allowed:
+                raise ScopeViolation(reason)
+
+    async def _probe_tls_metadata(self, host: str, port: int) -> Optional[Dict[str, Any]]:
+        """Obtiene versión TLS y cipher suite negociada en puertos TLS para inventario CBOM."""
+        if port not in TLS_PORTS:
+            return None
+        writer: Optional[asyncio.StreamWriter] = None
+        try:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(host=host, port=port, ssl=ctx, server_hostname=host),
+                timeout=self.timeout,
+            )
+            ssl_obj = writer.get_extra_info("ssl_object")
+            if ssl_obj is None:
+                return None
+            cipher_info = ssl_obj.cipher()
+            return {
+                "tls_version": ssl_obj.version(),
+                "cipher_suite": cipher_info[0] if cipher_info else None,
+            }
+        except Exception:
+            return None
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
 
     async def _grab_banner(
         self,
@@ -167,7 +242,7 @@ class PortScanner:
             try:
                 probe = (
                     f"HEAD / HTTP/1.1\r\nHost: {host}\r\n"
-                    f"User-Agent: ATOMUM-Scanner/2.0\r\nConnection: close\r\n\r\n"
+                    f"User-Agent: ATOMUM-Scanner/5.0\r\nConnection: close\r\n\r\n"
                 ).encode("utf-8", errors="ignore")
                 writer.write(probe)
                 await writer.drain()
@@ -189,19 +264,30 @@ class PortScanner:
 
         return None
 
-    def _enrich_vulns(self, host: str, port: int, banner: Optional[str], base_vulns: str) -> str:
-        if not banner or self._cpe_repo is None:
-            return base_vulns
-
+    def _enrich_vulns(
+        self,
+        host: str,
+        port: int,
+        banner: Optional[str],
+        base_vulns: str,
+        observed_crypto: Optional[Dict[str, Any]] = None,
+    ) -> str:
         try:
             enriched = enrich_service_finding(
                 target=host,
                 port=port,
-                banner=banner,
+                banner=banner or "",
                 repository=self._cpe_repo,
                 crypto_analyzer=self._crypto_analyzer,
-                observed_crypto=None,
+                observed_crypto=observed_crypto,
             )
+            cbom_asset = enriched.get("cbom_asset")
+            if isinstance(cbom_asset, CBOMAsset):
+                self.last_cbom_assets.append(cbom_asset)
+
+            if not banner or self._cpe_repo is None:
+                return base_vulns
+
             cves: List[str] = enriched.get("cves") or []
             matches = enriched.get("cpe_matches") or []
 
@@ -218,12 +304,19 @@ class PortScanner:
                 if top_match.cpe_uri and top_match.cpe_uri not in base_vulns:
                     parts.append(f"CPE: {top_match.cpe_uri}")
 
+            if isinstance(cbom_asset, CBOMAsset) and cbom_asset.posture_flags:
+                parts.append(f"CBOM: {', '.join(cbom_asset.posture_flags)}")
+
             return " | ".join(parts) if parts else base_vulns
         except Exception:
             return base_vulns
 
     async def _probe_port(self, host: str, port: int) -> None:
+        if self.emergency_stop is not None and self.emergency_stop.halted:
+            return
         async with self.semaphore:
+            if self.emergency_stop is not None and self.emergency_stop.halted:
+                return
             writer: Optional[asyncio.StreamWriter] = None
             try:
                 reader, writer = await asyncio.wait_for(
@@ -231,9 +324,16 @@ class PortScanner:
                     timeout=self.timeout,
                 )
                 banner = await self._grab_banner(host=host, port=port, reader=reader, writer=writer)
+                observed_crypto = await self._probe_tls_metadata(host=host, port=port)
                 service, os_guess = _guess_os_and_service(port=port, banner=banner)
                 base_vulns = _check_known_vulnerabilities(port=port, banner=banner)
-                vulns = self._enrich_vulns(host=host, port=port, banner=banner, base_vulns=base_vulns)
+                vulns = self._enrich_vulns(
+                    host=host,
+                    port=port,
+                    banner=banner,
+                    base_vulns=base_vulns,
+                    observed_crypto=observed_crypto,
+                )
 
                 if self.on_open is not None:
                     result: BannerResult = (
@@ -262,5 +362,7 @@ class PortScanner:
         unique_ports = list(dict.fromkeys(ports))
         if not unique_ports:
             return
+        self._check_governance(host=host, port=unique_ports[0] if len(unique_ports) == 1 else None)
+        self.last_cbom_assets = []
         tasks = [asyncio.create_task(self._probe_port(host=host, port=p)) for p in unique_ports]
         await asyncio.gather(*tasks, return_exceptions=True)
