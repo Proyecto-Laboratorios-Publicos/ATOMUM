@@ -13,7 +13,6 @@ from core.guardrails import (
     EmergencyHaltViolation,
     GuardrailViolation,
     ScopeViolation,
-    enforce_policy,
 )
 
 __all__ = ["MitigationEngine", "HIGH_IMPACT_TECHNIQUES"]
@@ -56,11 +55,6 @@ class MitigationEngine:
                 return str(val).strip()
         return "soc.endpoint.local"
 
-    @enforce_policy(
-        impact=ActionImpact.STATE_MUTATION,
-        action_name="apply_mitigation",
-        target_param="target",
-    )
     def _execute_governed_mitigation(
         self,
         technique_id: str,
@@ -139,6 +133,16 @@ class MitigationEngine:
                     "approval_request_id": decision.approval_request_id,
                     "target": target,
                     "details": decision.reason,
+                }
+        elif self.scope_guard is not None:
+            allowed_scope, scope_reason = self.scope_guard.check_target(host=target)
+            if not allowed_scope:
+                return {
+                    "technique_id": normalized_tech,
+                    "action_taken": action,
+                    "status": "blocked",
+                    "target": target,
+                    "details": scope_reason,
                 }
 
         try:
