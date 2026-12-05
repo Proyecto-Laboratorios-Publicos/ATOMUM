@@ -2,7 +2,7 @@
 core/governance.py
 --------------------
 Capa de gobernanza, control de alcance, parada de emergencia,
-aprobación humana y registro de auditoría inmutable para ATOMUM.
+aprobación humana y registro de auditoría inmutable con cadena SHA-256 para ATOMUM v5.0.
 """
 
 from __future__ import annotations
@@ -18,9 +18,21 @@ import uuid
 
 from pydantic import BaseModel, Field
 
+GENESIS_HASH = "0" * 64
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _canonical_sha256(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class ActionImpact(str, Enum):
@@ -68,6 +80,7 @@ class GovernanceDecision(BaseModel):
 
     allowed: bool
     reason: str
+    code: str = "OK"
     requires_human_approval: bool = False
     approval_request_id: str | None = None
     halt_triggered: bool = False
@@ -87,21 +100,15 @@ class ValidatedEvidence(BaseModel):
 
     def model_post_init(self, __context: Any) -> None:
         if not self.evidence_sha256:
-            canonical = json.dumps(
+            self.evidence_sha256 = _canonical_sha256(
                 {
                     "source_tool": self.source_tool,
                     "target": self.target,
                     "command_or_query": self.command_or_query,
                     "observed_data": self.observed_data,
                     "raw_excerpt": self.raw_excerpt,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-                default=str,
+                }
             )
-            self.evidence_sha256 = hashlib.sha256(
-                canonical.encode("utf-8")
-            ).hexdigest()
 
 
 class LLMTriage(BaseModel):
@@ -115,7 +122,7 @@ class LLMTriage(BaseModel):
 
 
 class AuditRecord(BaseModel):
-    """Entrada inmutable del registro de auditoría del sistema."""
+    """Entrada inmutable del registro de auditoría encadenada criptográficamente (SHA-256)."""
 
     record_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     timestamp: datetime = Field(default_factory=_utcnow)
@@ -125,6 +132,27 @@ class AuditRecord(BaseModel):
     action: str | None = None
     outcome: Literal["allowed", "blocked", "pending_approval", "halted", "recorded"]
     details: dict[str, Any] = Field(default_factory=dict)
+    prev_hash: str = GENESIS_HASH
+    record_hash: str = ""
+
+    def compute_hash(self) -> str:
+        return _canonical_sha256(
+            {
+                "record_id": self.record_id,
+                "timestamp": self.timestamp.isoformat(),
+                "event_type": self.event_type,
+                "actor": self.actor,
+                "target": self.target,
+                "action": self.action,
+                "outcome": self.outcome,
+                "details": self.details,
+                "prev_hash": self.prev_hash,
+            }
+        )
+
+    def model_post_init(self, __context: Any) -> None:
+        if not self.record_hash:
+            self.record_hash = self.compute_hash()
 
 
 class AuditFindingEnvelope(BaseModel):
@@ -157,6 +185,10 @@ class EmergencyStop:
         self.consecutive_errors = 0
         self.halted = False
         self.halt_reason: str | None = None
+
+    @property
+    def is_triggered(self) -> bool:
+        return self.halted
 
     def trigger(self, reason: str) -> None:
         with self._lock:
@@ -226,7 +258,7 @@ class EmergencyStop:
 
 
 class ScopeGuard:
-    """Valida hosts, direcciones IP/CIDR y puertos contra una ScopePolicy."""
+    """Valida hosts, direcciones IP/CIDR, repositorios y puertos contra una ScopePolicy."""
 
     def __init__(self, policy: ScopePolicy) -> None:
         self.policy = policy
@@ -385,7 +417,7 @@ class HumanApprovalGate:
 
 
 class GovernanceController:
-    """Coordina alcance, parada de emergencia, aprobación humana y auditoría."""
+    """Coordina alcance, parada de emergencia, aprobación humana y auditoría encadenada."""
 
     def __init__(self, policy: ScopePolicy) -> None:
         self.policy = policy
@@ -410,33 +442,53 @@ class GovernanceController:
         action: str | None = None,
         details: dict[str, Any] | None = None,
     ) -> AuditRecord:
-        rec = AuditRecord(
-            event_type=event_type,
-            actor=actor,
-            target=target,
-            action=action,
-            outcome=outcome,
-            details=details or {},
-        )
         with self._lock:
+            prev_hash = self.audit_log[-1].record_hash if self.audit_log else GENESIS_HASH
+            rec = AuditRecord(
+                event_type=event_type,
+                actor=actor,
+                target=target,
+                action=action,
+                outcome=outcome,
+                details=details or {},
+                prev_hash=prev_hash,
+            )
             self.audit_log.append(rec)
-        return rec
+            return rec
+
+    def verify_audit_chain(self) -> tuple[bool, str]:
+        """Verifica la integridad criptográfica SHA-256 de toda la cadena de auditoría."""
+        with self._lock:
+            expected_prev = GENESIS_HASH
+            for idx, record in enumerate(self.audit_log):
+                if record.prev_hash != expected_prev:
+                    return False, f"Ruptura de enlace prev_hash en índice {idx} ({record.record_id})"
+                recomputed = record.compute_hash()
+                if record.record_hash != recomputed:
+                    return False, f"Alteración detectada en record_hash en índice {idx} ({record.record_id})"
+                expected_prev = record.record_hash
+            return True, f"Cadena de auditoría íntegra ({len(self.audit_log)} registros verificados)"
 
     def authorize_action(
         self,
         actor: str,
-        action_type: str | ActionImpact,
-        target: str,
+        action_type: str | ActionImpact = ActionImpact.LOW_IMPACT,
+        target: str = "",
         port: int | None = None,
         resolved_ips: list[str] | None = None,
         approval_request_id: str | None = None,
         rationale: str = "",
         impact: ActionImpact | str | None = None,
+        action_name: str | None = None,
+        host: str | None = None,
     ) -> GovernanceDecision:
+        effective_action = action_name if action_name is not None else action_type
+        effective_target = host if host is not None else target
+
         normalized_action = (
-            action_type.value
-            if isinstance(action_type, ActionImpact)
-            else str(action_type)
+            effective_action.value
+            if isinstance(effective_action, ActionImpact)
+            else str(effective_action)
         )
         normalized_impact = (
             impact.value if isinstance(impact, ActionImpact) else str(impact) if impact else None
@@ -447,19 +499,20 @@ class GovernanceController:
             self._record(
                 event_type="emergency_stop",
                 actor=actor,
-                target=target,
+                target=effective_target,
                 action=normalized_action,
                 outcome="halted",
                 details={"reason": halt_reason},
             )
             return GovernanceDecision(
                 allowed=False,
+                code="EMERGENCY_STOP",
                 reason=halt_reason or "Ejecución detenida por parada de emergencia",
                 halt_triggered=True,
             )
 
         scope_ok, scope_reason = self.scope_guard.check_target(
-            host=target,
+            host=effective_target,
             port=port,
             resolved_ips=resolved_ips,
         )
@@ -467,12 +520,16 @@ class GovernanceController:
             self._record(
                 event_type="scope_check",
                 actor=actor,
-                target=target,
+                target=effective_target,
                 action=normalized_action,
                 outcome="blocked",
                 details={"reason": scope_reason, "port": port},
             )
-            return GovernanceDecision(allowed=False, reason=scope_reason)
+            return GovernanceDecision(
+                allowed=False,
+                code="OUT_OF_SCOPE",
+                reason=scope_reason,
+            )
 
         needs_approval = self.approval_gate.requires_approval(normalized_action) or (
             normalized_impact is not None
@@ -483,8 +540,8 @@ class GovernanceController:
             if not self.approval_gate.is_approved(approval_request_id):
                 req_id = approval_request_id or self.approval_gate.create_request(
                     action_type=normalized_impact or normalized_action,
-                    target=target,
-                    rationale=rationale or f"Acción '{normalized_action}' en '{target}'",
+                    target=effective_target,
+                    rationale=rationale or f"Acción '{normalized_action}' en '{effective_target}'",
                     metadata={
                         "port": port,
                         "actor": actor,
@@ -494,7 +551,7 @@ class GovernanceController:
                 self._record(
                     event_type="human_approval",
                     actor=actor,
-                    target=target,
+                    target=effective_target,
                     action=normalized_action,
                     outcome="pending_approval",
                     details={
@@ -504,6 +561,7 @@ class GovernanceController:
                 )
                 return GovernanceDecision(
                     allowed=False,
+                    code="APPROVAL_REQUIRED",
                     reason="Se requiere aprobación humana explícita antes de ejecutar",
                     requires_human_approval=True,
                     approval_request_id=req_id,
@@ -512,7 +570,7 @@ class GovernanceController:
         self._record(
             event_type="action_authorization",
             actor=actor,
-            target=target,
+            target=effective_target,
             action=normalized_action,
             outcome="allowed",
             details={
@@ -523,6 +581,7 @@ class GovernanceController:
         )
         return GovernanceDecision(
             allowed=True,
+            code="AUTHORIZED",
             reason="Acción autorizada bajo política de gobernanza",
             approval_request_id=approval_request_id,
         )
