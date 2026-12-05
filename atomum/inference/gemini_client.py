@@ -7,13 +7,16 @@ from config.settings import settings
 
 class GeminiInferenceClient:
     def __init__(
-        self,
-        api_key: Optional[str] = None,
-        model: str = settings.MODEL_NAME
+        self, api_key: Optional[str] = None, model: str = settings.MODEL_NAME
     ) -> None:
-        self.api_key = api_key or settings.GEMINI_API_KEY
-        if not self.api_key:
+        raw_key = api_key or (
+            settings.GEMINI_API_KEY.get_secret_value()
+            if settings.GEMINI_API_KEY
+            else None
+        )
+        if not raw_key:
             raise ValueError("La API key para Gemini no ha sido configurada.")
+        self.api_key = raw_key
         self.model = model
         self.client = genai.Client(api_key=self.api_key)
 
@@ -22,28 +25,51 @@ class GeminiInferenceClient:
         prompt: str,
         payload: Dict[str, Any] | List[Any] | str,
     ) -> Dict[str, Any]:
-        """Ejecuta la inferencia de forma asíncrona solicitando un JSON estructurado."""
+        """Ejecuta la inferencia soportando tanto salida de texto/código como JSON estructurado."""
         payload_str = (
             payload
             if isinstance(payload, str)
             else json.dumps(payload, ensure_ascii=False)
         )
-        full_content=f"{prompt}\n\nDatos del payload:\n{payload_str}"
-        system_instruction=(
-    "Eres un motor de inferencia técnico de precisión para la plataforma ATOMUM. "
-    "Tu única salida permitida es un único objeto JSON válido en texto plano, sin bloques Markdown "
-    "(nunca uses ```json ni ```), sin texto introductorio ni explicaciones fuera del JSON.\n"
-    "El objeto JSON raíz debe contener EXACTAMENTE estas tres claves:\n"
-    "1. 'status': string, uno de estos valores: 'ok', 'partial' o 'error'.\n"
-    "2. 'summary': string conciso en español (máximo 2 oraciones) que resuma el resultado o hallazgo.\n"
-    "3. 'data_json': string que contenga un objeto JSON válido serializado (escapando comillas dobles "
-    "internas correctamente) con los datos estructurados solicitados en el prompt y el payload.\n"
-    "Reglas estrictas:\n"
-    "- No incluyas claves adicionales en el objeto raíz.\n"
-    "- Si no hay hallazgos o datos específicos, coloca '{}' como string dentro de 'data_json'.\n"
-    "- Asegúrate de que tanto el JSON exterior como el JSON interno de 'data_json' sean sintácticamente válidos."
-)
+        is_code_or_chat = "```python" in payload_str or isinstance(payload, dict) and "messages" in payload
+
         try:
+            if is_code_or_chat:
+                # Modo directo para Consola Cognitiva y generación de código en Auto-Mejora
+                messages = payload.get("messages", []) if isinstance(payload, dict) else []
+                sys_msg = next((m["content"] for m in messages if m.get("role") == "system"), None)
+                user_msg = next(
+                    (m["content"] for m in reversed(messages) if m.get("role") == "user"),
+                    payload_str,
+                )
+
+                response = await self.client.aio.models.generate_content(
+                    model=self.model,
+                    contents=user_msg,
+                    config=types.GenerateContentConfig(
+                        temperature=0.2,
+                        system_instruction=sys_msg,
+                    ),
+                )
+                text_out = response.text or ""
+                return {
+                    "status": "ok",
+                    "output": text_out,
+                    "text": text_out,
+                    "summary": text_out[:200],
+                    "data": {"raw": text_out},
+                }
+
+            # Modo estructurado JSON para tareas analíticas
+            full_content = f"{prompt}\n\nDatos del payload:\n{payload_str}"
+            system_instruction = (
+                "Eres un motor de inferencia técnico de precisión para la plataforma ATOMUM. "
+                "Tu única salida permitida es un único objeto JSON válido en texto plano, sin bloques Markdown. "
+                "El objeto JSON raíz debe contener EXACTAMENTE estas tres claves: "
+                "'status' ('ok', 'partial' o 'error'), 'summary' (máximo 2 oraciones) y "
+                "'data_json' (string JSON válido serializado)."
+            )
+
             response = await self.client.aio.models.generate_content(
                 model=self.model,
                 contents=full_content,
@@ -53,23 +79,11 @@ class GeminiInferenceClient:
                     system_instruction=system_instruction,
                 ),
             )
-
             raw_text = response.text or "{}"
             try:
                 parsed = json.loads(raw_text)
             except json.JSONDecodeError:
-                parsed = {
-                    "status": "ok",
-                    "summary": "Respuesta recibida en formato texto",
-                    "data_json": raw_text,
-                }
-
-            if not isinstance(parsed, dict):
-                parsed = {
-                    "status": "ok",
-                    "summary": "Respuesta recibida",
-                    "data_json": json.dumps(parsed, ensure_ascii=False),
-                }
+                parsed = {"status": "ok", "summary": "Respuesta recibida", "data_json": raw_text}
 
             raw_data_json = parsed.get("data_json", "{}")
             if isinstance(raw_data_json, dict):
@@ -80,10 +94,13 @@ class GeminiInferenceClient:
                 except json.JSONDecodeError:
                     parsed_data = {"raw": str(raw_data_json)}
 
+            formatted_output = f"**{parsed.get('summary', '')}**\n\n```json\n{json.dumps(parsed_data, indent=2, ensure_ascii=False)}\n```"
             return {
                 "status": parsed.get("status", "ok"),
                 "summary": parsed.get("summary", ""),
                 "data": parsed_data,
+                "output": formatted_output,
+                "text": formatted_output,
             }
         except Exception as e:
             raise RuntimeError(f"Error al conectar con Gemini API: {e}") from e
