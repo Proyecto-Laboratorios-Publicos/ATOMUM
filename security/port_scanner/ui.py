@@ -44,6 +44,7 @@ def call_gemini_api(prompt: str) -> str:
 
 HIGH_RISK_PORTS = {21, 22, 23, 445, 1433, 3389, 6379, 27017}
 MEDIUM_RISK_PORTS = {80, 443, 3000, 3001, 3306, 5432, 8000, 8080, 8443, 9443}
+INFRASTRUCTURE_PORTS = {53}
 TOP_COMMON_PORTS = (
     "21,22,23,25,53,80,110,135,139,143,443,445,465,587,636,993,995,"
     "1433,1521,2049,2375,2376,3000,3001,3306,3389,5000,5432,5601,5900,"
@@ -67,9 +68,14 @@ def _classify_risk(port: int, vulns_text: str, banner_text: str = "") -> str:
         "WEAK_SIGNATURE_ALGORITHM",
         "INSECURE_NEGOTIATED_TLS",
         "LOW_SYMMETRIC_STRENGTH",
+        "AXFR",
     )
     if port in HIGH_RISK_PORTS or any(token in vulns_upper for token in high_tokens):
         return "🔴 Alto"
+
+    # Puertos de infraestructura estándar (ej. DNS 53) sin hallazgos críticos ni transferencia de zona abierta
+    if port in INFRASTRUCTURE_PORTS:
+        return "🟢 Bajo"
 
     if "POSIBLE FILTRO PERIMETRAL" in vulns_upper or (
         banner_clean in {"", "Desconocido"} and port not in HIGH_RISK_PORTS
@@ -137,12 +143,25 @@ def _normalize_report_line(line_text: str) -> str:
     return cleaned.strip()
 
 
+def _extract_tls_common_name(tls_audits: List[Dict[str, Any]], fallback_host: str) -> Optional[str]:
+    """Extrae el Common Name (CN) del certificado TLS para usarlo como vhost alternativo si el raíz da 404."""
+    for audit in tls_audits:
+        subject = str(audit.get("subject") or "")
+        cn_match = re.search(r"CN=([^,/\s]+)", subject)
+        if cn_match:
+            candidate = cn_match.group(1).strip().lstrip("*.")
+            if candidate and candidate.lower() != fallback_host.lower():
+                return candidate
+    return None
+
+
 def _build_web_hygiene_rows(hygiene_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Convierte hallazgos de WebHygieneFinding en filas limpias para tablas y reportes."""
     rows: List[Dict[str, Any]] = []
     for item in hygiene_items:
         scheme = str(item.get("scheme", "http")).upper()
         port = item.get("port", "")
+        audited_host = item.get("audited_host") or item.get("target") or ""
         missing = item.get("missing_headers") or []
         present = list((item.get("present_headers") or {}).keys())
         notes = item.get("risk_notes") or []
@@ -158,6 +177,7 @@ def _build_web_hygiene_rows(hygiene_items: List[Dict[str, Any]]) -> List[Dict[st
         rows.append(
             {
                 "Endpoint": f"{scheme} ({port})",
+                "Host Auditado": audited_host,
                 "HTTP": item.get("status_code") or "N/D",
                 "Cabeceras OK": ", ".join(present) if present else "Ninguna clave",
                 "Cabeceras Faltantes": ", ".join(missing) if missing else "Ninguna",
@@ -192,7 +212,7 @@ def _build_docx_bytes(
         doc.add_heading("Reconocimiento OSINT Pasivo (DNS & Certificate Transparency)", level=1)
         subs = osint_data.get("subdomains") or []
         if subs:
-            doc.add_paragraph(f"Subdominios descubiertos (crt.sh): {', '.join(subs[:25])}")
+            doc.add_paragraph(f"Subdominios descubiertos (CT): {', '.join(subs[:25])}")
         for note in (osint_data.get("osint_notes") or []):
             doc.add_paragraph(f"Nota OSINT: {note}", style="List Bullet")
 
@@ -211,7 +231,7 @@ def _build_docx_bytes(
         doc.add_heading("Higiene Web y Cabeceras HTTP", level=1)
         for h_row in hygiene_rows:
             doc.add_paragraph(
-                f"Endpoint: {h_row.get('Endpoint')} | HTTP: {h_row.get('HTTP')} | "
+                f"Endpoint: {h_row.get('Endpoint')} ({h_row.get('Host Auditado')}) | HTTP: {h_row.get('HTTP')} | "
                 f"Faltantes: {h_row.get('Cabeceras Faltantes')} | "
                 f"Gobernanza: {h_row.get('Gobernanza / Redir')} | "
                 f"Observaciones: {h_row.get('Observaciones')}",
@@ -328,8 +348,8 @@ def _build_pdf_bytes(
         pdf.set_font("Arial", "", 9)
         for h_row in hygiene_rows:
             line = (
-                f"Endpoint: {h_row.get('Endpoint')} | HTTP: {h_row.get('HTTP')} | "
-                f"Gov: {h_row.get('Gobernanza / Redir')}"
+                f"Endpoint: {h_row.get('Endpoint')} ({h_row.get('Host Auditado')}) | "
+                f"HTTP: {h_row.get('HTTP')} | Gov: {h_row.get('Gobernanza / Redir')}"
             )
             safe_line = line.encode("latin-1", "replace").decode("latin-1")
             pdf.cell(190, 6, safe_line, ln=True)
@@ -454,6 +474,7 @@ def _build_html_report(
                 f'<div class="port-card">'
                 f"<div>"
                 f'<span class="port-badge">{html.escape(str(h_row.get("Endpoint", "")), quote=True)} '
+                f'— {html.escape(str(h_row.get("Host Auditado", "")), quote=True)} '
                 f'(HTTP {html.escape(str(h_row.get("HTTP", "")), quote=True)})</span><br>'
                 f'<span style="font-size: 13px; color: var(--text-muted);">'
                 f'Gobernanza: {html.escape(str(h_row.get("Gobernanza / Redir", "")), quote=True)} | '
@@ -653,7 +674,7 @@ Objetivo analizado: <strong style="color: var(--accent-blue);">{safe_target}</st
 {cbom_section_html}
 {ai_section_html}
 <footer>
-ATOMUM Modular Core v5.2 &bull; Motor Activo: Gemini AI Engine &bull; Auditoría Autónoma &amp; Post-Cuántica (CBOM)
+ATOMUM Modular Core v5.3 &bull; Motor Activo: Gemini AI Engine &bull; Auditoría Autónoma &amp; Post-Cuántica (CBOM)
 </footer>
 </div>
 </body>
@@ -900,12 +921,16 @@ def render_port_scanner_tab() -> None:
                             for a in scanner.last_tls_audits
                             if a.get("port") is not None
                         ]
+                        cert_cn_vhost = _extract_tls_common_name(
+                            scanner.last_tls_audits, raw_target
+                        )
                         hygiene_auditor = WebHygieneAuditor(timeout=3.5)
                         hygiene_res = new_loop.run_until_complete(
                             hygiene_auditor.audit_ports(
                                 host=raw_target,
                                 open_ports=open_port_nums,
                                 tls_ports_detected=tls_port_nums,
+                                fallback_vhost=cert_cn_vhost,
                             )
                         )
                         hygiene_payload = [h.to_dict() for h in hygiene_res]
@@ -963,18 +988,22 @@ def render_port_scanner_tab() -> None:
             osint_data.get("subdomains")
             or osint_data.get("osint_notes")
             or osint_data.get("dns_records")
+            or osint_data.get("ct_error")
         ):
             with st.expander("🕵️ Reconocimiento OSINT Pasivo (DNS & Certificate Transparency)", expanded=False):
                 subs = osint_data.get("subdomains") or []
                 issuers = osint_data.get("recent_issuers") or []
                 notes = osint_data.get("osint_notes") or []
                 dns_rec = osint_data.get("dns_records") or {}
+                ct_err = osint_data.get("ct_error")
 
                 if notes:
                     for n in notes:
                         st.caption(f"⚠️ {n}")
                 if issuers:
-                    st.markdown(f"**Emisores TLS Observados (crt.sh):** `{', '.join(issuers)}`")
+                    st.markdown(f"**Emisores TLS Observados (CT):** `{', '.join(issuers)}`")
+                if ct_err:
+                    st.caption(f"ℹ️ Consulta Certificate Transparency: {ct_err}")
                 if subs:
                     st.markdown(f"**Subdominios Observados ({len(subs)}):** `{', '.join(subs[:30])}`")
                 if dns_rec:
@@ -1054,14 +1083,15 @@ def render_port_scanner_tab() -> None:
                         f"{hygiene_context}"
                         f"{cbom_context}"
                         f"{osint_context}\n\n"
-                        "Redacta un Informe Técnico y Ejecutivo de Auditoría EXHAUSTIVO y DETALLADO siguiendo estas reglas ESTRICTAS de formato:\n"
-                        "1. NO utilices tablas Markdown (nada de barras '|') ni emojis complejos.\n"
+                        "Redacta un Informe Técnico y Ejecutivo de Auditoría EXHAUSTIVO y DETALLADO siguiendo estas reglas ESTRICTAS de formato y rigor técnico:\n"
+                        "1. NO utilices tablas Markdown (nada de barras '|'), NO utilices delimitadores LaTeX ('$') ni emojis complejos.\n"
                         "2. Utiliza secciones numeradas claras y listas con viñetas simples ('-').\n"
-                        "3. Distingue explícitamente entre hallazgos confirmados en capa 7 (banners/TLS) y puertos abiertos sin respuesta en capa 7 (posibles filtros perimetrales o TCP SYN Proxy).\n"
-                        "4. Sé sumamente detallado y técnico en cada sección, evitando resúmenes superficiales. Desarrolla:\n"
+                        "3. Rigor de severidad: distingue explícitamente entre vulnerabilidades críticas explotables y debilidades de hardening o cumplimiento (como falta de redirección HTTP a HTTPS, cabeceras ausentes, registros DMARC/CAA o adopción Post-Cuántica).\n"
+                        "4. Distingue explícitamente entre hallazgos confirmados en capa 7 (banners/TLS) y puertos abiertos sin respuesta en capa 7 (posibles filtros perimetrales o TCP SYN Proxy).\n"
+                        "5. Escribe todos los comandos, cabeceras HTTP y registros DNS en texto plano limpio y listo para copiar/pegar. Desarrolla:\n"
                         "   - 1. Resumen Ejecutivo e Impacto de Negocio (evaluación global de exposición, riesgo 'Harvest Now, Decrypt Later' y cumplimiento normativo ISO 27001 / PCI-DSS / NIST PQC).\n"
                         "   - 2. Análisis Técnico Profundo por Puerto, Banner, Cabeceras HTTP y Criptografía (versiones exactas, CVEs asociados, debilidades TLS/certificados y preparación Post-Cuántica).\n"
-                        "   - 3. Guía Técnica de Hardening y Remediación (incluye parámetros exactos de configuración TLS 1.3, grupos híbridos X25519MLKEM768, cabeceras de seguridad HTTP, archivos a modificar y comandos específicos de mitigación).\n"
+                        "   - 3. Guía Técnica de Hardening y Remediación (incluye parámetros exactos de configuración TLS 1.3, grupos híbridos X25519MLKEM768, cabeceras de seguridad HTTP, registros DNS SPF/DMARC/CAA, archivos a modificar y comandos específicos de mitigación).\n"
                         "   - 4. Estrategia de Detección y Monitoreo (qué logs revisar, reglas de alerta o indicadores de compromiso).\n"
                         "   - 5. Hoja de Ruta y Plan de Acción Priorizado (corto, mediano y largo plazo con responsables sugeridos)."
                     )
