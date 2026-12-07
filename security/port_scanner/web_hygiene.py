@@ -1,7 +1,8 @@
 """
 Auditoría pasiva/no intrusiva de higiene web para ATOMUM:
-- Cabeceras de seguridad HTTP (HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy).
+- Cabeceras de seguridad HTTP (HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy).
 - Verificación de redirección HTTP (80) -> HTTPS (443) y fuga de versiones en cabeceras.
+- Fallback automático al vhost del certificado (ej. www.<dominio>) si el dominio raíz responde 404.
 - Consulta estándar de /.well-known/security.txt (RFC 9116) y /robots.txt.
 """
 
@@ -41,6 +42,11 @@ SECURITY_HEADERS_CHECKLIST: List[Tuple[str, str, str]] = [
         "Referrer-Policy",
         "Controla la fuga de URLs o parámetros sensibles en la cabecera Referer.",
     ),
+    (
+        "permissions-policy",
+        "Permissions-Policy",
+        "Limita el acceso del navegador a APIs sensibles (cámara, micrófono, geolocalización).",
+    ),
 ]
 
 
@@ -49,6 +55,7 @@ class WebHygieneFinding:
     target: str
     scheme: str
     port: int
+    audited_host: Optional[str] = None
     status_code: Optional[int] = None
     final_url: Optional[str] = None
     redirects_to_https: bool = False
@@ -66,6 +73,7 @@ class WebHygieneFinding:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "target": self.target,
+            "audited_host": self.audited_host or self.target,
             "scheme": self.scheme,
             "port": self.port,
             "status_code": self.status_code,
@@ -105,7 +113,7 @@ def _fetch_http_sync(
     follow_redirects: bool = True,
     verify_ssl: bool = False,
 ) -> Tuple[Optional[int], Dict[str, str], str, str]:
-    """Realiza una petición GET/HEAD segura y retorna (status, headers_lower, body_text, final_url)."""
+    """Realiza una petición GET segura y retorna (status, headers_lower, body_text, final_url)."""
     handlers: List[Any] = []
     ssl_ctx = _build_ssl_context(verify_ssl=verify_ssl)
     handlers.append(url_request.HTTPSHandler(context=ssl_ctx))
@@ -117,7 +125,7 @@ def _fetch_http_sync(
         url=url,
         method="GET",
         headers={
-            "User-Agent": "ATOMUM-WebHygiene/5.2 (+https://github.com/Proyecto-Laboratorios-Publicos/ATOMUM)",
+            "User-Agent": "ATOMUM-WebHygiene/5.3 (+https://github.com/Proyecto-Laboratorios-Publicos/ATOMUM)",
             "Accept": "text/html,text/plain,*/*;q=0.8",
             "Connection": "close",
         },
@@ -152,12 +160,16 @@ def _audit_endpoint_sync(
     use_https: bool,
     timeout: float = 4.0,
     check_governance_files: bool = True,
+    fallback_vhost: Optional[str] = None,
 ) -> WebHygieneFinding:
     scheme = "https" if use_https else "http"
     default_port = 443 if use_https else 80
-    base_url = f"{scheme}://{host}" if port == default_port else f"{scheme}://{host}:{port}"
-
-    finding = WebHygieneFinding(target=host, scheme=scheme, port=port)
+    effective_host = host
+    base_url = (
+        f"{scheme}://{effective_host}"
+        if port == default_port
+        else f"{scheme}://{effective_host}:{port}"
+    )
 
     # 1. Petición sin seguir redirección para detectar 301/302 hacia HTTPS en HTTP
     status_raw, headers_raw, _body_raw, _ = _fetch_http_sync(
@@ -165,12 +177,48 @@ def _audit_endpoint_sync(
         timeout=timeout,
         follow_redirects=False,
     )
+
+    # Si el dominio raíz devuelve 404 (vhost no configurado en raíz) y existe un CN alternativo
+    # (ej. www.dominio.com), reintentar contra el vhost del certificado
+    clean_fallback = (fallback_vhost or "").strip().lstrip("*.")
+    if (
+        status_raw == 404
+        and clean_fallback
+        and clean_fallback.lower() != host.lower()
+    ):
+        fb_url = (
+            f"{scheme}://{clean_fallback}"
+            if port == default_port
+            else f"{scheme}://{clean_fallback}:{port}"
+        )
+        fb_status, fb_headers, _fb_body, _ = _fetch_http_sync(
+            url=fb_url,
+            timeout=timeout,
+            follow_redirects=False,
+        )
+        if fb_status is not None and fb_status != 404:
+            effective_host = clean_fallback
+            base_url = fb_url
+            status_raw = fb_status
+            headers_raw = fb_headers
+
+    finding = WebHygieneFinding(
+        target=host,
+        audited_host=effective_host,
+        scheme=scheme,
+        port=port,
+    )
+
     if status_raw is None and not headers_raw:
         finding.error = f"Sin respuesta HTTP/HTTPS en {base_url}"
         return finding
 
     location_hdr = headers_raw.get("location", "")
-    if not use_https and status_raw in {301, 302, 307, 308} and location_hdr.lower().startswith("https://"):
+    if (
+        not use_https
+        and status_raw in {301, 302, 307, 308}
+        and location_hdr.lower().startswith("https://")
+    ):
         finding.redirects_to_https = True
 
     # 2. Petición siguiendo redirección para auditar cabeceras efectivas
@@ -182,6 +230,9 @@ def _audit_endpoint_sync(
     headers_map = headers_eff or headers_raw
     finding.status_code = status_eff if status_eff is not None else status_raw
     finding.final_url = final_url
+
+    if effective_host.lower() != host.lower():
+        finding.risk_notes.append(f"Vhost resuelto vía CN certificado: {effective_host}")
 
     finding.server_header = headers_map.get("server")
     finding.powered_by_header = headers_map.get("x-powered-by")
@@ -209,7 +260,7 @@ def _audit_endpoint_sync(
         )
 
     # 4. Archivos públicos de gobernanza (/security.txt y /robots.txt)
-    if check_governance_files:
+    if check_governance_files and (finding.status_code or 500) < 400:
         sec_url = f"{base_url}/.well-known/security.txt"
         sec_status, _sec_hdrs, sec_body, _ = _fetch_http_sync(
             url=sec_url,
@@ -253,20 +304,31 @@ class WebHygieneAuditor:
         host: str,
         open_ports: List[int],
         tls_ports_detected: Optional[List[int]] = None,
+        fallback_vhost: Optional[str] = None,
     ) -> List[WebHygieneFinding]:
         tls_set = set(tls_ports_detected or [])
         web_candidates = [
-            p for p in sorted(set(open_ports))
+            p
+            for p in sorted(set(open_ports))
             if p in {80, 81, 85, 443, 3000, 3001, 5000, 8000, 8008, 8080, 8081, 8443, 8888, 9000, 9090, 9443}
             or p in tls_set
         ]
         if not web_candidates:
             return []
 
+        # Inferir www.<host> como fallback si no se pasó explícitamente y host no empieza con www.
+        effective_fallback = fallback_vhost
+        if not effective_fallback and "." in host and not host.lower().startswith("www."):
+            effective_fallback = f"www.{host}"
+
         loop = asyncio.get_running_loop()
         tasks = []
+        # Priorizar HTTPS para consultar security.txt/robots.txt en el endpoint cifrado si existe
+        has_https_candidate = any((p in {443, 8443, 9443}) or (p in tls_set) for p in web_candidates)
+
         for idx, port in enumerate(web_candidates):
             use_https = (port in {443, 8443, 9443}) or (port in tls_set)
+            should_check_gov = use_https if has_https_candidate else (idx == 0)
             tasks.append(
                 loop.run_in_executor(
                     None,
@@ -275,7 +337,8 @@ class WebHygieneAuditor:
                     port,
                     use_https,
                     self.timeout,
-                    idx == 0,
+                    should_check_gov,
+                    effective_fallback,
                 )
             )
 
