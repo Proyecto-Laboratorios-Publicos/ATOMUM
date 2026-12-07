@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import datetime
 import socket
@@ -14,8 +16,11 @@ DEPRECATED_PROTOCOLS = {"SSLv2", "SSLv3", "TLSv1", "TLSv1.1"}
 # Patrones de cifrados débiles (sin Forward Secrecy, RC4, 3DES, CBC, NULL, EXPORT)
 WEAK_CIPHER_TOKENS = (
     "NULL", "EXPORT", "DES", "3DES", "RC4", "RC2",
-    "MD5", "ADH", "AECDH", "CBC", "anon"
+    "MD5", "ADH", "AECDH", "CBC", "ANON",
 )
+
+# Algoritmos de firma débiles en certificados X.509
+WEAK_SIGNATURE_HASHES = {"MD2", "MD5", "SHA1", "SHA-1"}
 
 # Grupos híbridos Post-Cuánticos reconocidos por OpenSSL 3.2+ / 3.5+ y navegadores
 PQC_HYBRID_GROUPS = (
@@ -40,13 +45,15 @@ class TLSAuditResult:
     cert_days_remaining: Optional[int] = None
     public_key_algo: Optional[str] = None
     public_key_bits: Optional[int] = None
+    signature_algorithm: Optional[str] = None
     pqc_ready: bool = False
     quantum_risk_level: str = "HIGH"  # LOW (PQC híbrido), MEDIUM (TLS 1.3 clásico), HIGH (TLS <=1.2 o débil)
     findings: List[Dict[str, str]] = field(default_factory=list)
 
+
 class TLSAuditor:
     def __init__(self, timeout: float = 5.0):
-        self.timeout = timeout
+        self.timeout = max(0.5, float(timeout))
 
     async def audit_endpoint(self, host: str, port: int) -> TLSAuditResult:
         result = TLSAuditResult(host=host, port=port)
@@ -69,17 +76,18 @@ class TLSAuditor:
         # Evaluar debilidades en la negociación principal
         self._evaluate_ciphers_and_protocol(result)
 
-        # 2. Verificar si acepta protocolos obsoletos (TLS 1.0 / 1.1)
-        legacy_versions = await asyncio.to_thread(self._probe_legacy_tls, host, port)
+        # 2 y 3. Ejecutar sondas legadas (TLS 1.0/1.1) y Post-Cuánticas (PQC) en paralelo
+        legacy_task = asyncio.to_thread(self._probe_legacy_tls, host, port)
+        pqc_task = asyncio.to_thread(self._probe_pqc_groups, host, port)
+        legacy_versions, pqc_group = await asyncio.gather(legacy_task, pqc_task)
+
         for ver in legacy_versions:
             result.findings.append({
                 "severity": "HIGH",
                 "code": "DEPRECATED_TLS_VERSION",
-                "detail": f"El servidor aún acepta conexiones mediante {ver}."
+                "detail": f"El servidor aún acepta conexiones mediante {ver}.",
             })
 
-        # 3. Evaluar preparación Post-Cuántica (PQC)
-        pqc_group = await asyncio.to_thread(self._probe_pqc_groups, host, port)
         if pqc_group:
             result.pqc_ready = True
             result.key_exchange_group = pqc_group
@@ -87,12 +95,17 @@ class TLSAuditor:
             result.findings.append({
                 "severity": "INFO",
                 "code": "PQC_HYBRID_SUPPORTED",
-                "detail": f"Soporte activo de intercambio híbrido Post-Cuántico: {pqc_group}."
+                "detail": f"Soporte activo de intercambio híbrido Post-Cuántico: {pqc_group}.",
             })
         else:
             result.pqc_ready = False
+            has_legacy_or_weak = any(
+                f["severity"] in {"CRITICAL", "HIGH"} for f in result.findings
+            )
             result.quantum_risk_level = (
-                "MEDIUM" if result.negotiated_version == "TLSv1.3" else "HIGH"
+                "MEDIUM"
+                if (result.negotiated_version == "TLSv1.3" and not has_legacy_or_weak)
+                else "HIGH"
             )
             result.findings.append({
                 "severity": "MEDIUM",
@@ -100,7 +113,7 @@ class TLSAuditor:
                 "detail": (
                     "Sin intercambio de claves híbrido Post-Cuántico (ML-KEM/Kyber). "
                     "Vulnerable a recolección de tráfico 'Harvest Now, Decrypt Later'."
-                )
+                ),
             })
 
         return result
@@ -114,16 +127,20 @@ class TLSAuditor:
         try:
             with socket.create_connection((host, port), timeout=self.timeout) as sock:
                 with ctx.wrap_socket(sock, server_hostname=host) as ssock:
-                    cipher_name, version, cipher_bits = ssock.cipher()
+                    cipher_info = ssock.cipher()
+                    cipher_name = cipher_info[0] if cipher_info else None
+                    version = cipher_info[1] if cipher_info else ssock.version()
+                    cipher_bits = cipher_info[2] if cipher_info else None
                     cert_der = ssock.getpeercert(binary_form=True)
-                    # En Python 3.12+ / OpenSSL 3.x se puede obtener el grupo negociado si está disponible
-                    group = getattr(ssock, "shared_ciphers", lambda: None)()
+                    negotiated_group = (
+                        ssock.group() if hasattr(ssock, "group") else None
+                    )
                     return {
                         "version": version,
                         "cipher_name": cipher_name,
                         "cipher_bits": cipher_bits,
                         "cert_der": cert_der,
-                        "group": None,
+                        "group": negotiated_group,
                     }
         except (ssl.SSLError, socket.timeout, OSError):
             return None
@@ -133,6 +150,24 @@ class TLSAuditor:
         result.cert_subject = cert.subject.rfc4514_string()
         result.cert_issuer = cert.issuer.rfc4514_string()
 
+        if result.cert_subject and result.cert_subject == result.cert_issuer:
+            result.findings.append({
+                "severity": "MEDIUM",
+                "code": "SELF_SIGNED_CERT",
+                "detail": "El certificado X.509 es autofirmado (Issuer == Subject).",
+            })
+
+        # Algoritmo de firma del certificado (ej. sha256WithRSAEncryption -> sha256)
+        if cert.signature_hash_algorithm is not None:
+            sig_name = cert.signature_hash_algorithm.name.upper()
+            result.signature_algorithm = sig_name
+            if sig_name in WEAK_SIGNATURE_HASHES:
+                result.findings.append({
+                    "severity": "HIGH",
+                    "code": "WEAK_SIGNATURE_ALGORITHM",
+                    "detail": f"Certificado firmado con algoritmo hash débil: {sig_name}.",
+                })
+
         now = datetime.datetime.now(datetime.timezone.utc)
         delta = cert.not_valid_after_utc - now
         result.cert_days_remaining = delta.days
@@ -141,13 +176,13 @@ class TLSAuditor:
             result.findings.append({
                 "severity": "CRITICAL",
                 "code": "CERT_EXPIRED",
-                "detail": f"Certificado expirado hace {abs(delta.days)} días."
+                "detail": f"Certificado expirado hace {abs(delta.days)} días.",
             })
         elif delta.days < 15:
             result.findings.append({
                 "severity": "MEDIUM",
                 "code": "CERT_EXPIRING_SOON",
-                "detail": f"El certificado expira en {delta.days} días."
+                "detail": f"El certificado expira en {delta.days} días.",
             })
 
         # Evaluar clave pública (vulnerable a algoritmo de Shor en computación cuántica)
@@ -159,7 +194,7 @@ class TLSAuditor:
                 result.findings.append({
                     "severity": "HIGH",
                     "code": "WEAK_RSA_KEY",
-                    "detail": f"Clave RSA débil ({pub_key.key_size} bits; mínimo recomendado: 2048)."
+                    "detail": f"Clave RSA débil ({pub_key.key_size} bits; mínimo recomendado: 2048).",
                 })
         elif isinstance(pub_key, ec.EllipticCurvePublicKey):
             result.public_key_algo = f"ECDSA ({pub_key.curve.name})"
@@ -168,7 +203,7 @@ class TLSAuditor:
                 result.findings.append({
                     "severity": "HIGH",
                     "code": "WEAK_ECC_CURVE",
-                    "detail": f"Curva elíptica insuficiente ({pub_key.curve.name})."
+                    "detail": f"Curva elíptica insuficiente ({pub_key.curve.name}).",
                 })
         elif isinstance(pub_key, (ed25519.Ed25519PublicKey, ed448.Ed448PublicKey)):
             result.public_key_algo = "EdDSA"
@@ -179,28 +214,29 @@ class TLSAuditor:
             result.findings.append({
                 "severity": "HIGH",
                 "code": "INSECURE_NEGOTIATED_TLS",
-                "detail": f"Protocolo obsoleto negociado por defecto: {result.negotiated_version}."
+                "detail": f"Protocolo obsoleto negociado por defecto: {result.negotiated_version}.",
             })
 
         if result.cipher_suite:
+            cipher_upper = result.cipher_suite.upper()
             for token in WEAK_CIPHER_TOKENS:
-                if token in result.cipher_suite.upper():
+                if token in cipher_upper:
                     result.findings.append({
                         "severity": "MEDIUM",
                         "code": "WEAK_CIPHER_SUITE",
-                        "detail": f"Suite con primitiva débil ({token}): {result.cipher_suite}."
+                        "detail": f"Suite con primitiva débil ({token}): {result.cipher_suite}.",
                     })
                     break
 
-        if result.cipher_bits and result.cipher_bits < 128:
+        if result.cipher_bits is not None and result.cipher_bits < 128:
             result.findings.append({
                 "severity": "HIGH",
                 "code": "LOW_SYMMETRIC_STRENGTH",
-                "detail": f"Longitud de clave simétrica inferior a 128 bits ({result.cipher_bits} bits)."
+                "detail": f"Longitud de clave simétrica inferior a 128 bits ({result.cipher_bits} bits).",
             })
 
     def _probe_legacy_tls(self, host: str, port: int) -> List[str]:
-        accepted = []
+        accepted: List[str] = []
         legacy_map = {
             "TLSv1": ssl.TLSVersion.TLSv1,
             "TLSv1.1": ssl.TLSVersion.TLSv1_1,
@@ -233,12 +269,18 @@ class TLSAuditor:
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
                 ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-                # set_ecdh_curve / set_groups según soporte de OpenSSL subyacente
-                if hasattr(ctx, "set_ecdh_curve"):
-                    ctx.set_ecdh_curve(group)
+
+                if not hasattr(ctx, "set_ecdh_curve"):
+                    return None
+                # set_ecdh_curve lanza ValueError si OpenSSL local no conoce el grupo PQC
+                ctx.set_ecdh_curve(group)
 
                 with socket.create_connection((host, port), timeout=self.timeout) as sock:
-                    with ctx.wrap_socket(sock, server_hostname=host):
+                    with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                        if hasattr(ssock, "group"):
+                            negotiated = ssock.group()
+                            if negotiated and negotiated != group:
+                                continue
                         return group
             except (ssl.SSLError, ValueError, OSError):
                 continue
