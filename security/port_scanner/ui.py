@@ -1,7 +1,7 @@
 """
 Interfaz visual para el Escáner de Puertos TCP de ATOMUM con Banner Grabbing,
-resolución previa de DNS, correlación de CVEs, auditoría TLS/Post-Cuántica (CBOM),
-detección de WAF/filtros de borde, Resumen Ejecutivo con IA (Gemini) y Exportación Multiformato.
+reconocimiento OSINT pasivo (DNS/crt.sh), correlación de CVEs, auditoría TLS/Post-Cuántica (CBOM),
+higiene HTTP/cabeceras de seguridad, Resumen Ejecutivo con IA (Gemini) y Exportación Multiformato.
 """
 
 import asyncio
@@ -16,9 +16,11 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 import streamlit as st
-from security.port_scanner.core import BannerResult, PortResult, PortScanner
-from security.port_scanner.utils import parse_port_range, validate_target
 from config.settings import settings
+from security.port_scanner.core import BannerResult, PortResult, PortScanner
+from security.port_scanner.osint_recon import PassiveOSINTRecon
+from security.port_scanner.utils import parse_port_range, validate_target
+from security.port_scanner.web_hygiene import WebHygieneAuditor
 
 
 def call_gemini_api(prompt: str) -> str:
@@ -69,8 +71,6 @@ def _classify_risk(port: int, vulns_text: str, banner_text: str = "") -> str:
     if port in HIGH_RISK_PORTS or any(token in vulns_upper for token in high_tokens):
         return "🔴 Alto"
 
-    # Si el puerto no devolvió banner en capa 7 (posible TCP SYN Proxy / filtro perimetral),
-    # evitar falsos positivos en rojo y clasificar como riesgo moderado sujeto a verificación.
     if "POSIBLE FILTRO PERIMETRAL" in vulns_upper or (
         banner_clean in {"", "Desconocido"} and port not in HIGH_RISK_PORTS
     ):
@@ -137,22 +137,64 @@ def _normalize_report_line(line_text: str) -> str:
     return cleaned.strip()
 
 
+def _build_web_hygiene_rows(hygiene_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Convierte hallazgos de WebHygieneFinding en filas limpias para tablas y reportes."""
+    rows: List[Dict[str, Any]] = []
+    for item in hygiene_items:
+        scheme = str(item.get("scheme", "http")).upper()
+        port = item.get("port", "")
+        missing = item.get("missing_headers") or []
+        present = list((item.get("present_headers") or {}).keys())
+        notes = item.get("risk_notes") or []
+
+        gov_flags: List[str] = []
+        if item.get("security_txt_found"):
+            gov_flags.append("security.txt OK")
+        if item.get("robots_txt_found"):
+            gov_flags.append("robots.txt OK")
+        if str(item.get("scheme", "")).lower() == "http":
+            gov_flags.append("301/302->HTTPS OK" if item.get("redirects_to_https") else "Sin redirect HTTPS")
+
+        rows.append(
+            {
+                "Endpoint": f"{scheme} ({port})",
+                "HTTP": item.get("status_code") or "N/D",
+                "Cabeceras OK": ", ".join(present) if present else "Ninguna clave",
+                "Cabeceras Faltantes": ", ".join(missing) if missing else "Ninguna",
+                "Gobernanza / Redir": " | ".join(gov_flags) if gov_flags else "N/A",
+                "Observaciones": " | ".join(notes) if notes else "Sin observaciones",
+            }
+        )
+    return rows
+
+
 def _build_docx_bytes(
     target: str,
     elapsed: float,
     results: List[Dict[str, Any]],
     ai_report: str,
     cbom_rows: Optional[List[Dict[str, Any]]] = None,
+    hygiene_rows: Optional[List[Dict[str, Any]]] = None,
+    osint_data: Optional[Dict[str, Any]] = None,
 ) -> bytes:
     from docx import Document
 
     cbom_rows = cbom_rows or []
+    hygiene_rows = hygiene_rows or []
     doc = Document()
     doc.add_heading(f"Reporte de Auditoría ATOMUM: {target}", 0)
     doc.add_paragraph(
         f"Fecha de ejecución: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
     )
     doc.add_paragraph(f"Tiempo de escaneo: {elapsed:.2f} segundos")
+
+    if osint_data and (osint_data.get("subdomains") or osint_data.get("osint_notes") or osint_data.get("dns_records")):
+        doc.add_heading("Reconocimiento OSINT Pasivo (DNS & Certificate Transparency)", level=1)
+        subs = osint_data.get("subdomains") or []
+        if subs:
+            doc.add_paragraph(f"Subdominios descubiertos (crt.sh): {', '.join(subs[:25])}")
+        for note in (osint_data.get("osint_notes") or []):
+            doc.add_paragraph(f"Nota OSINT: {note}", style="List Bullet")
 
     doc.add_heading("Hallazgos de Puertos Abiertos", level=1)
     for r in results:
@@ -164,6 +206,17 @@ def _build_docx_bytes(
             f"Versión: {r['Banner / Versión']} | Riesgos/CVEs: {r['CVEs / Riesgos']}",
             style="List Bullet",
         )
+
+    if hygiene_rows:
+        doc.add_heading("Higiene Web y Cabeceras HTTP", level=1)
+        for h_row in hygiene_rows:
+            doc.add_paragraph(
+                f"Endpoint: {h_row.get('Endpoint')} | HTTP: {h_row.get('HTTP')} | "
+                f"Faltantes: {h_row.get('Cabeceras Faltantes')} | "
+                f"Gobernanza: {h_row.get('Gobernanza / Redir')} | "
+                f"Observaciones: {h_row.get('Observaciones')}",
+                style="List Bullet",
+            )
 
     if cbom_rows:
         doc.add_heading("Inventario Criptográfico (CBOM) y Postura Post-Cuántica", level=1)
@@ -230,10 +283,12 @@ def _build_pdf_bytes(
     results: List[Dict[str, Any]],
     ai_report: str,
     cbom_rows: Optional[List[Dict[str, Any]]] = None,
+    hygiene_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> bytes:
     from fpdf import FPDF
 
     cbom_rows = cbom_rows or []
+    hygiene_rows = hygiene_rows or []
     pdf = FPDF()
     pdf.add_page()
     pdf.set_margins(left=10, top=10, right=10)
@@ -265,6 +320,19 @@ def _build_pdf_bytes(
         line = f"Port: {r['Puerto']} | Serv: {r['Servicio']} | OS: {r['SO Estimado']}{lat} | Risk: [{clean_risk}]"
         safe_line = line.encode("latin-1", "replace").decode("latin-1")
         pdf.cell(190, 6, safe_line, ln=True)
+
+    if hygiene_rows:
+        pdf.ln(5)
+        pdf.set_font("Arial", "B", 12)
+        pdf.cell(190, 10, "Web Hygiene & HTTP Headers:", ln=True)
+        pdf.set_font("Arial", "", 9)
+        for h_row in hygiene_rows:
+            line = (
+                f"Endpoint: {h_row.get('Endpoint')} | HTTP: {h_row.get('HTTP')} | "
+                f"Gov: {h_row.get('Gobernanza / Redir')}"
+            )
+            safe_line = line.encode("latin-1", "replace").decode("latin-1")
+            pdf.cell(190, 6, safe_line, ln=True)
 
     if cbom_rows:
         pdf.ln(5)
@@ -319,8 +387,10 @@ def _build_html_report(
     results: List[Dict[str, Any]],
     ai_report: str,
     cbom_rows: Optional[List[Dict[str, Any]]] = None,
+    hygiene_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     cbom_rows = cbom_rows or []
+    hygiene_rows = hygiene_rows or []
     total_ports_count = len(results)
     high_risks_count = sum(
         1
@@ -372,6 +442,37 @@ def _build_html_report(
             f"</div>"
             f'<div><span class="risk-tag {css_risk}">{clean_risk_text}</span></div>'
             f"</div>\n"
+        )
+
+    hygiene_section_html = ""
+    if hygiene_rows:
+        h_cards = ""
+        for h_row in hygiene_rows:
+            missing_txt = str(h_row.get("Cabeceras Faltantes", ""))
+            css_h = "risk-med" if missing_txt and missing_txt != "Ninguna" else "risk-low"
+            h_cards += (
+                f'<div class="port-card">'
+                f"<div>"
+                f'<span class="port-badge">{html.escape(str(h_row.get("Endpoint", "")), quote=True)} '
+                f'(HTTP {html.escape(str(h_row.get("HTTP", "")), quote=True)})</span><br>'
+                f'<span style="font-size: 13px; color: var(--text-muted);">'
+                f'Gobernanza: {html.escape(str(h_row.get("Gobernanza / Redir", "")), quote=True)} | '
+                f'Faltantes: {html.escape(missing_txt, quote=True)}'
+                f"</span><br>"
+                f'<span style="font-size: 12px; color: var(--text-muted);">'
+                f'Observaciones: {html.escape(str(h_row.get("Observaciones", "")), quote=True)}'
+                f"</span>"
+                f"</div>"
+                f'<div><span class="risk-tag {css_h}">{html.escape(str(h_row.get("Gobernanza / Redir", "Web")), quote=True)}</span></div>'
+                f"</div>\n"
+            )
+        hygiene_section_html = (
+            '<h2 onclick="toggleSection(\'hygieneSection\')" style="margin-top: 25px;">'
+            "🌐 Higiene Web y Cabeceras HTTP <span>▼</span></h2>"
+            '<div id="hygieneSection" class="collapsible-content" style="max-height: 1200px;">'
+            '<div class="port-grid" style="margin-top: 15px;">'
+            f"{h_cards}"
+            "</div></div>\n"
         )
 
     cbom_section_html = ""
@@ -548,6 +649,7 @@ Objetivo analizado: <strong style="color: var(--accent-blue);">{safe_target}</st
 {port_cards_html}
 </div>
 </div>
+{hygiene_section_html}
 {cbom_section_html}
 {ai_section_html}
 <footer>
@@ -593,8 +695,8 @@ def render_port_scanner_tab() -> None:
         "🛡️ Escáner de Puertos, Banners & Auditoría Criptográfica Post-Cuántica (CBOM)"
     )
     st.markdown(
-        "Auditoría asíncrona TCP con resolución previa de DNS, sonda adaptativa HTTP/TLS, "
-        "inspección profunda PQC (ML-KEM/Kyber), inventario CBOM y análisis ejecutivo con IA."
+        "Auditoría asíncrona TCP con reconocimiento OSINT pasivo, sonda adaptativa HTTP/TLS, "
+        "higiene web, inspección PQC (ML-KEM/Kyber), inventario CBOM y análisis ejecutivo con IA."
     )
 
     with st.form("port_scanner_form"):
@@ -621,7 +723,7 @@ def render_port_scanner_tab() -> None:
             index=0,
         )
 
-        col_opt1, col_opt2 = st.columns(2)
+        col_opt1, col_opt2, col_opt3 = st.columns(3)
         with col_opt1:
             concurrency = st.slider(
                 "Concurrencia simultánea (Manual)",
@@ -637,6 +739,11 @@ def render_port_scanner_tab() -> None:
                 max_value=5.0,
                 value=1.5,
                 step=0.5,
+            )
+        with col_opt3:
+            enable_osint_hygiene = st.checkbox(
+                "Incluir OSINT Pasivo e Higiene Web",
+                value=True,
             )
 
         submitted = st.form_submit_button("Iniciar Auditoría de Puertos 🚀")
@@ -767,16 +874,41 @@ def render_port_scanner_tab() -> None:
             on_close=handle_close,
         )
 
+        osint_payload: Dict[str, Any] = {}
+        hygiene_payload: List[Dict[str, Any]] = []
+
         start_time = datetime.now()
         with st.spinner(
-            "🔍 Ejecutando escaneo asíncrono, sonda adaptativa HTTP/TLS y auditoría PQC..."
+            "🔍 Ejecutando reconocimiento OSINT, escaneo asíncrono, higiene web y auditoría PQC..."
         ):
             try:
                 new_loop = asyncio.new_event_loop()
                 try:
+                    if enable_osint_hygiene:
+                        osint_recon = PassiveOSINTRecon(timeout=4.0, include_ct=True)
+                        osint_res = new_loop.run_until_complete(osint_recon.collect(raw_target))
+                        osint_payload = osint_res.to_dict()
+
                     new_loop.run_until_complete(
                         scanner.scan_ports(resolved_or_error, ports_list)
                     )
+
+                    if enable_osint_hygiene and open_ports_data:
+                        open_port_nums = [int(r["Puerto"]) for r in open_ports_data]
+                        tls_port_nums = [
+                            int(a.get("port"))
+                            for a in scanner.last_tls_audits
+                            if a.get("port") is not None
+                        ]
+                        hygiene_auditor = WebHygieneAuditor(timeout=3.5)
+                        hygiene_res = new_loop.run_until_complete(
+                            hygiene_auditor.audit_ports(
+                                host=raw_target,
+                                open_ports=open_port_nums,
+                                tls_ports_detected=tls_port_nums,
+                            )
+                        )
+                        hygiene_payload = [h.to_dict() for h in hygiene_res]
                 finally:
                     new_loop.close()
             except Exception as ex:
@@ -785,7 +917,6 @@ def render_port_scanner_tab() -> None:
                 )
                 return
 
-        # Enriquecer cada puerto abierto con la latencia real registrada en scanner.last_port_metrics
         port_metrics = getattr(scanner, "last_port_metrics", {})
         for row in open_ports_data:
             m = port_metrics.get(row["Puerto"], {})
@@ -800,6 +931,8 @@ def render_port_scanner_tab() -> None:
             asset.model_dump(mode="json") for asset in scanner.last_cbom_assets
         ]
         st.session_state["scanner_last_tls_audits"] = list(scanner.last_tls_audits)
+        st.session_state["scanner_last_osint"] = osint_payload
+        st.session_state["scanner_last_hygiene"] = hygiene_payload
         st.session_state["scanner_last_target"] = raw_target
         st.session_state["scanner_last_elapsed"] = elapsed
         if "scanner_last_ai_report" in st.session_state:
@@ -812,6 +945,12 @@ def render_port_scanner_tab() -> None:
         cbom_raw: List[Dict[str, Any]] = st.session_state.get(
             "scanner_last_cbom", []
         )
+        osint_data: Dict[str, Any] = st.session_state.get(
+            "scanner_last_osint", {}
+        )
+        hygiene_raw: List[Dict[str, Any]] = st.session_state.get(
+            "scanner_last_hygiene", []
+        )
         last_target: str = st.session_state.get("scanner_last_target", "")
         elapsed: float = st.session_state.get("scanner_last_elapsed", 0.0)
         safe_target_file = _safe_filename_part(last_target)
@@ -820,10 +959,43 @@ def render_port_scanner_tab() -> None:
             f"✅ Auditoría sobre `{last_target}` completada en {elapsed:.2f} segundos."
         )
 
+        if osint_data and (
+            osint_data.get("subdomains")
+            or osint_data.get("osint_notes")
+            or osint_data.get("dns_records")
+        ):
+            with st.expander("🕵️ Reconocimiento OSINT Pasivo (DNS & Certificate Transparency)", expanded=False):
+                subs = osint_data.get("subdomains") or []
+                issuers = osint_data.get("recent_issuers") or []
+                notes = osint_data.get("osint_notes") or []
+                dns_rec = osint_data.get("dns_records") or {}
+
+                if notes:
+                    for n in notes:
+                        st.caption(f"⚠️ {n}")
+                if issuers:
+                    st.markdown(f"**Emisores TLS Observados (crt.sh):** `{', '.join(issuers)}`")
+                if subs:
+                    st.markdown(f"**Subdominios Observados ({len(subs)}):** `{', '.join(subs[:30])}`")
+                if dns_rec:
+                    st.json(dns_rec)
+
         if results:
             df = pd.DataFrame(results)
             st.markdown("### 📊 Puertos Abiertos y Hallazgos")
             st.dataframe(df, use_container_width=True)
+
+            hygiene_rows = _build_web_hygiene_rows(hygiene_raw)
+            if hygiene_rows:
+                st.markdown("### 🌐 Higiene Web, Cabeceras HTTP y Gobernanza")
+                st.dataframe(pd.DataFrame(hygiene_rows), use_container_width=True)
+                for h_item in hygiene_raw:
+                    if h_item.get("security_txt_found") and h_item.get("security_txt_preview"):
+                        st.caption(
+                            f"📄 `security.txt` detectado: {' | '.join(h_item['security_txt_preview'])}"
+                        )
+            else:
+                hygiene_rows = []
 
             cbom_rows = _build_cbom_table_rows(cbom_raw)
             st.markdown("### 🔐 Inventario Criptográfico (CBOM) y Preparación Post-Cuántica")
@@ -861,20 +1033,35 @@ def render_port_scanner_tab() -> None:
                             "\n\nInventario Criptográfico (CBOM) y Postura Post-Cuántica (PQC) detectada:\n"
                             f"{pd.DataFrame(cbom_rows).to_string(index=False)}\n"
                         )
+                    hygiene_context = ""
+                    if hygiene_rows:
+                        hygiene_context = (
+                            "\n\nHigiene Web y Cabeceras HTTP detectada:\n"
+                            f"{pd.DataFrame(hygiene_rows).to_string(index=False)}\n"
+                        )
+                    osint_context = ""
+                    if osint_data and (osint_data.get("subdomains") or osint_data.get("osint_notes")):
+                        osint_context = (
+                            "\n\nHallazgos OSINT Pasivos:\n"
+                            f"Subdominios: {', '.join((osint_data.get('subdomains') or [])[:20])}\n"
+                            f"Notas: {' | '.join(osint_data.get('osint_notes') or [])}\n"
+                        )
 
                     prompt_ai = (
                         f"Actúa como un Arquitecto Senior de Ciberseguridad y Pentester. Analiza en profundidad los siguientes "
                         f"puertos abiertos, banners e higiene criptográfica detectados en el objetivo {last_target}:\n"
                         f"{df.to_string(index=False)}"
-                        f"{cbom_context}\n\n"
+                        f"{hygiene_context}"
+                        f"{cbom_context}"
+                        f"{osint_context}\n\n"
                         "Redacta un Informe Técnico y Ejecutivo de Auditoría EXHAUSTIVO y DETALLADO siguiendo estas reglas ESTRICTAS de formato:\n"
                         "1. NO utilices tablas Markdown (nada de barras '|') ni emojis complejos.\n"
                         "2. Utiliza secciones numeradas claras y listas con viñetas simples ('-').\n"
                         "3. Distingue explícitamente entre hallazgos confirmados en capa 7 (banners/TLS) y puertos abiertos sin respuesta en capa 7 (posibles filtros perimetrales o TCP SYN Proxy).\n"
                         "4. Sé sumamente detallado y técnico en cada sección, evitando resúmenes superficiales. Desarrolla:\n"
                         "   - 1. Resumen Ejecutivo e Impacto de Negocio (evaluación global de exposición, riesgo 'Harvest Now, Decrypt Later' y cumplimiento normativo ISO 27001 / PCI-DSS / NIST PQC).\n"
-                        "   - 2. Análisis Técnico Profundo por Puerto, Banner y Criptografía (versiones exactas, CVEs asociados, debilidades TLS/certificados y preparación Post-Cuántica).\n"
-                        "   - 3. Guía Técnica de Hardening y Remediación (incluye parámetros exactos de configuración TLS 1.3, grupos híbridos X25519MLKEM768, archivos a modificar y comandos específicos de mitigación).\n"
+                        "   - 2. Análisis Técnico Profundo por Puerto, Banner, Cabeceras HTTP y Criptografía (versiones exactas, CVEs asociados, debilidades TLS/certificados y preparación Post-Cuántica).\n"
+                        "   - 3. Guía Técnica de Hardening y Remediación (incluye parámetros exactos de configuración TLS 1.3, grupos híbridos X25519MLKEM768, cabeceras de seguridad HTTP, archivos a modificar y comandos específicos de mitigación).\n"
                         "   - 4. Estrategia de Detección y Monitoreo (qué logs revisar, reglas de alerta o indicadores de compromiso).\n"
                         "   - 5. Hoja de Ruta y Plan de Acción Priorizado (corto, mediano y largo plazo con responsables sugeridos)."
                     )
@@ -915,7 +1102,9 @@ def render_port_scanner_tab() -> None:
                         "target": last_target,
                         "elapsed_seconds": elapsed,
                         "results": results,
+                        "web_hygiene": hygiene_raw,
                         "cbom_inventory": cbom_raw,
+                        "osint_recon": osint_data,
                         "ai_report": ai_report_content,
                     },
                     indent=4,
@@ -930,7 +1119,13 @@ def render_port_scanner_tab() -> None:
             elif export_format == "Word (.docx)":
                 try:
                     docx_bytes = _build_docx_bytes(
-                        last_target, elapsed, results, ai_report_content, cbom_rows
+                        last_target,
+                        elapsed,
+                        results,
+                        ai_report_content,
+                        cbom_rows,
+                        hygiene_rows,
+                        osint_data,
                     )
                     st.download_button(
                         label="⬇️ Descargar Reporte en Word (.docx)",
@@ -945,7 +1140,12 @@ def render_port_scanner_tab() -> None:
             elif export_format == "PDF":
                 try:
                     pdf_bytes = _build_pdf_bytes(
-                        last_target, elapsed, results, ai_report_content, cbom_rows
+                        last_target,
+                        elapsed,
+                        results,
+                        ai_report_content,
+                        cbom_rows,
+                        hygiene_rows,
                     )
                     st.download_button(
                         label="⬇️ Descargar Reporte en PDF",
@@ -960,7 +1160,12 @@ def render_port_scanner_tab() -> None:
             elif export_format == "HTML Interactivo (.html)":
                 try:
                     html_content = _build_html_report(
-                        last_target, elapsed, results, ai_report_content, cbom_rows
+                        last_target,
+                        elapsed,
+                        results,
+                        ai_report_content,
+                        cbom_rows,
+                        hygiene_rows,
                     )
                     st.download_button(
                         label="⬇️ Descargar Reporte HTML Corporativo Avanzado (.html)",
