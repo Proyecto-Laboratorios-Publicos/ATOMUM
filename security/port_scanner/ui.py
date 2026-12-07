@@ -1,7 +1,7 @@
 """
 Interfaz visual para el Escáner de Puertos TCP de ATOMUM con Banner Grabbing,
-resolución previa de DNS, correlación de CVEs, criticidad por colores,
-Resumen Ejecutivo con IA (Gemini) y Exportación Multiformato (CSV, JSON, Word, PDF, HTML).
+resolución previa de DNS, correlación de CVEs, auditoría TLS/Post-Cuántica (CBOM),
+criticidad por colores, Resumen Ejecutivo con IA (Gemini) y Exportación Multiformato.
 """
 
 import asyncio
@@ -20,6 +20,7 @@ from security.port_scanner.core import BannerResult, PortResult, PortScanner
 from security.port_scanner.utils import parse_port_range, validate_target
 from config.settings import settings
 
+
 def call_gemini_api(prompt: str) -> str:
     """Ejecuta la inferencia utilizando la API de Google Gemini para el informe del escáner."""
     api_key = os.getenv("GEMINI_API_KEY", "")
@@ -27,10 +28,9 @@ def call_gemini_api(prompt: str) -> str:
         return "⚠️ `GEMINI_API_KEY` no configurada. No se puede generar el informe con IA."
     try:
         from google import genai
-        from google.genai import types
 
         client = genai.Client(api_key=api_key)
-        
+
         response = client.models.generate_content(
             model=getattr(settings, "MODEL_NAME"),
             contents=prompt,
@@ -41,22 +41,38 @@ def call_gemini_api(prompt: str) -> str:
 
 
 HIGH_RISK_PORTS = {21, 22, 23, 445, 1433, 3389, 6379, 27017}
-MEDIUM_RISK_PORTS = {80, 443, 3000, 3306, 5432, 8000, 8080, 8443}
+MEDIUM_RISK_PORTS = {80, 443, 3000, 3306, 5432, 8000, 8080, 8443, 9443}
 
 
 def _classify_risk(port: int, vulns_text: str) -> str:
-    """Clasifica el riesgo combinando exposición por puerto y señales de vulnerabilidad."""
+    """Clasifica el riesgo combinando exposición por puerto, CVEs y postura TLS/PQC."""
     vulns_upper = vulns_text.upper()
-    if port in HIGH_RISK_PORTS or any(
-        token in vulns_upper
-        for token in ("CRÍTICO", "BACKDOOR", "SIN CIFRADO", "CVE-2011-")
-    ):
+    high_tokens = (
+        "CRÍTICO",
+        "BACKDOOR",
+        "SIN CIFRADO",
+        "CVE-2011-",
+        "CERT_EXPIRED",
+        "DEPRECATED_TLS_VERSION",
+        "WEAK_RSA_KEY",
+        "WEAK_SIGNATURE_ALGORITHM",
+        "INSECURE_NEGOTIATED_TLS",
+        "LOW_SYMMETRIC_STRENGTH",
+    )
+    if port in HIGH_RISK_PORTS or any(token in vulns_upper for token in high_tokens):
         return "🔴 Alto"
-    if (
-        port in MEDIUM_RISK_PORTS
-        or "CVE-" in vulns_upper
-        or "VERIFICAR" in vulns_upper
-    ):
+
+    medium_tokens = (
+        "CVE-",
+        "VERIFICAR",
+        "NO_PQC_KEY_EXCHANGE",
+        "WEAK_CIPHER_SUITE",
+        "SELF_SIGNED_CERT",
+        "CERT_EXPIRING_SOON",
+        "PQC:HIGH",
+        "PQC:MEDIUM",
+    )
+    if port in MEDIUM_RISK_PORTS or any(token in vulns_upper for token in medium_tokens):
         return "🟡 Medio"
     return "🟢 Bajo"
 
@@ -70,6 +86,15 @@ def _clean_risk_label(risk_value: str) -> str:
         .replace("🟢 ", "")
         .strip()
     )
+
+
+def _format_pqc_badge(pqc_ready: bool, risk_level: str) -> str:
+    """Genera una etiqueta visual uniforme para el estado Post-Cuántico."""
+    if pqc_ready:
+        return "🟢 Híbrido PQC Activo"
+    if str(risk_level).upper() == "MEDIUM":
+        return "🟡 TLS 1.3 Clásico (Migrar a PQC)"
+    return "🔴 Riesgo Cuántico Alto"
 
 
 def _safe_filename_part(value: str) -> str:
@@ -102,9 +127,11 @@ def _build_docx_bytes(
     elapsed: float,
     results: List[Dict[str, Any]],
     ai_report: str,
+    cbom_rows: Optional_List = None,
 ) -> bytes:
     from docx import Document
 
+    cbom_rows = cbom_rows or []
     doc = Document()
     doc.add_heading(f"Reporte de Auditoría ATOMUM: {target}", 0)
     doc.add_paragraph(
@@ -121,6 +148,18 @@ def _build_docx_bytes(
             f"Riesgos/CVEs: {r['CVEs / Riesgos']}",
             style="List Bullet",
         )
+
+    if cbom_rows:
+        doc.add_heading("Inventario Criptográfico (CBOM) y Postura Post-Cuántica", level=1)
+        for item in cbom_rows:
+            pqc_clean = _clean_risk_label(str(item.get("Estado PQC", ""))).upper()
+            doc.add_paragraph(
+                f"Activo: {item.get('Activo')} | TLS: {item.get('Versión TLS')} | "
+                f"Suite: {item.get('Cipher Suite')} | Clave Pública: {item.get('Clave Pública')} | "
+                f"Intercambio PQC: {item.get('Grupo KEX / PQC')} | Estado: [{pqc_clean}] | "
+                f"Remediación: {item.get('Remediación')}",
+                style="List Bullet",
+            )
 
     if ai_report:
         doc.add_heading("Informe Ejecutivo y Hardening (Gemini AI)", level=1)
@@ -174,9 +213,11 @@ def _build_pdf_bytes(
     elapsed: float,
     results: List[Dict[str, Any]],
     ai_report: str,
+    cbom_rows: Optional_List = None,
 ) -> bytes:
     from fpdf import FPDF
 
+    cbom_rows = cbom_rows or []
     pdf = FPDF()
     pdf.add_page()
     pdf.set_margins(left=10, top=10, right=10)
@@ -207,6 +248,20 @@ def _build_pdf_bytes(
         line = f"Port: {r['Puerto']} | Serv: {r['Servicio']} | OS: {r['SO Estimado']} | Risk: [{clean_risk}]"
         safe_line = line.encode("latin-1", "replace").decode("latin-1")
         pdf.cell(190, 6, safe_line, ln=True)
+
+    if cbom_rows:
+        pdf.ln(5)
+        pdf.set_font("Arial", "B", 12)
+        pdf.cell(190, 10, "Cryptographic Inventory (CBOM) & PQC Readiness:", ln=True)
+        pdf.set_font("Arial", "", 9)
+        for item in cbom_rows:
+            pqc_clean = _clean_risk_label(str(item.get("Estado PQC", ""))).upper()
+            line = (
+                f"Asset: {item.get('Activo')} | TLS: {item.get('Versión TLS')} | "
+                f"Key: {item.get('Clave Pública')} | PQC: [{pqc_clean}]"
+            )
+            safe_line = line.encode("latin-1", "replace").decode("latin-1")
+            pdf.cell(190, 6, safe_line, ln=True)
 
     if ai_report:
         pdf.ln(5)
@@ -246,7 +301,9 @@ def _build_html_report(
     elapsed: float,
     results: List[Dict[str, Any]],
     ai_report: str,
+    cbom_rows: Optional_List = None,
 ) -> str:
+    cbom_rows = cbom_rows or []
     total_ports_count = len(results)
     high_risks_count = sum(
         1
@@ -254,6 +311,11 @@ def _build_html_report(
         if "ALTO" in _clean_risk_label(str(r["Riesgo"])).upper()
     )
     med_low_count = total_ports_count - high_risks_count
+    pqc_ready_count = sum(
+        1
+        for item in cbom_rows
+        if "ACTIVO" in _clean_risk_label(str(item.get("Estado PQC", ""))).upper()
+    )
 
     safe_target = html.escape(str(target), quote=True)
     safe_timestamp = html.escape(
@@ -291,6 +353,46 @@ def _build_html_report(
             f"</div>"
             f'<div><span class="risk-tag {css_risk}">{clean_risk_text}</span></div>'
             f"</div>\n"
+        )
+
+    cbom_section_html = ""
+    if cbom_rows:
+        cbom_cards_html = ""
+        for item in cbom_rows:
+            pqc_raw = _clean_risk_label(str(item.get("Estado PQC", "")))
+            pqc_up = pqc_raw.upper()
+            if "ALTO" in pqc_up:
+                css_pqc = "risk-high"
+            elif "MIGRAR" in pqc_up:
+                css_pqc = "risk-med"
+            else:
+                css_pqc = "risk-low"
+
+            cbom_cards_html += (
+                f'<div class="port-card">'
+                f"<div>"
+                f'<span class="port-badge">{html.escape(str(item.get("Activo", "")), quote=True)} '
+                f'({html.escape(str(item.get("Versión TLS", "")), quote=True)})</span><br>'
+                f'<span style="font-size: 13px; color: var(--text-muted);">'
+                f'Suite: {html.escape(str(item.get("Cipher Suite", "")), quote=True)} | '
+                f'Clave: {html.escape(str(item.get("Clave Pública", "")), quote=True)} | '
+                f'KEX: {html.escape(str(item.get("Grupo KEX / PQC", "")), quote=True)}'
+                f"</span><br>"
+                f'<span style="font-size: 12px; color: var(--text-muted);">'
+                f'Remediación: {html.escape(str(item.get("Remediación", "")), quote=True)}'
+                f"</span>"
+                f"</div>"
+                f'<div><span class="risk-tag {css_pqc}">{html.escape(pqc_raw, quote=True)}</span></div>'
+                f"</div>\n"
+            )
+
+        cbom_section_html = (
+            '<h2 onclick="toggleSection(\'cbomSection\')" style="margin-top: 25px;">'
+            "🔐 Inventario Criptográfico (CBOM) y Postura Post-Cuántica <span>▼</span></h2>"
+            '<div id="cbomSection" class="collapsible-content" style="max-height: 1200px;">'
+            '<div class="port-grid" style="margin-top: 15px;">'
+            f"{cbom_cards_html}"
+            "</div></div>\n"
         )
 
     ai_section_html = ""
@@ -416,6 +518,10 @@ Objetivo analizado: <strong style="color: var(--accent-blue);">{safe_target}</st
 <div class="kpi-title">Riesgo Moderado / Bajo</div>
 <div class="kpi-value">{med_low_count}</div>
 </div>
+<div class="kpi-card">
+<div class="kpi-title">Endpoints PQC Ready</div>
+<div class="kpi-value">{pqc_ready_count}/{len(cbom_rows)}</div>
+</div>
 </div>
 <h2 onclick="toggleSection('portsSection')">📊 Puertos Abiertos y Hallazgos <span>▼</span></h2>
 <div id="portsSection" class="collapsible-content" style="max-height: 1000px;">
@@ -423,22 +529,56 @@ Objetivo analizado: <strong style="color: var(--accent-blue);">{safe_target}</st
 {port_cards_html}
 </div>
 </div>
+{cbom_section_html}
 {ai_section_html}
 <footer>
-ATOMUM Modular Core v2.0 &bull; Motor Activo: Gemini AI Engine &bull; Auditoría Autónoma de Seguridad
+ATOMUM Modular Core v5.1 &bull; Motor Activo: Gemini AI Engine &bull; Auditoría Autónoma &amp; Post-Cuántica (CBOM)
 </footer>
 </div>
 </body>
 </html>"""
 
 
+Optional_List = List[Dict[str, Any]] | None
+
+
+def _build_cbom_table_rows(cbom_assets: List[Any]) -> List[Dict[str, Any]]:
+    """Transforma objetos CBOMAsset (o dicts serializados) en filas legibles para UI y reportes."""
+    rows: List[Dict[str, Any]] = []
+    for asset in cbom_assets:
+        data = asset.model_dump(mode="json") if hasattr(asset, "model_dump") else dict(asset)
+        key_algo = data.get("key_algorithm") or "N/D"
+        key_bits = data.get("key_bits")
+        key_label = f"{key_algo} ({key_bits}b)" if key_bits else key_algo
+        hints = data.get("remediation_hints") or []
+        flags = data.get("posture_flags") or []
+
+        rows.append(
+            {
+                "Activo": data.get("asset_id", "N/D"),
+                "Versión TLS": data.get("tls_version") or "N/D",
+                "Cipher Suite": data.get("cipher_suite") or "N/D",
+                "Clave Pública": key_label,
+                "Grupo KEX / PQC": data.get("key_exchange_group") or "Clásico (Sin ML-KEM)",
+                "Estado PQC": _format_pqc_badge(
+                    bool(data.get("pqc_ready", False)),
+                    str(data.get("quantum_risk_level", "HIGH")),
+                ),
+                "Hallazgos TLS": ", ".join(flags) if flags else "Sin anomalías críticas",
+                "Remediación": " | ".join(hints) if hints else "Mantener monitoreo criptográfico",
+                "SHA-256 CBOM": str(data.get("cbom_sha256", ""))[:16] + "...",
+            }
+        )
+    return sorted(rows, key=lambda x: str(x["Activo"]))
+
+
 def render_port_scanner_tab() -> None:
     st.subheader(
-        "🛡️ Escáner de Puertos, Banners & Auditoría de Vulnerabilidades"
+        "🛡️ Escáner de Puertos, Banners & Auditoría Criptográfica Post-Cuántica (CBOM)"
     )
     st.markdown(
         "Auditoría asíncrona TCP con resolución previa de DNS, banner grabbing en doble pasada, "
-        "clasificación de riesgo, análisis ejecutivo asistido por IA y exportación multiformato."
+        "inspección profunda TLS/PQC (ML-KEM/Kyber), inventario CBOM y análisis ejecutivo con IA."
     )
 
     with st.form("port_scanner_form"):
@@ -451,7 +591,7 @@ def render_port_scanner_tab() -> None:
         with col2:
             ports_input = st.text_input(
                 "Puertos a escanear (Modo Estándar / Personalizado)",
-                value="21,22,80,443,8080,3000-3010",
+                value="21,22,80,443,8080,8443,3000-3010",
             )
 
         scan_profile = st.radio(
@@ -606,7 +746,7 @@ def render_port_scanner_tab() -> None:
 
         start_time = datetime.now()
         with st.spinner(
-            "🔍 Ejecutando escaneo asíncrono y banner grabbing..."
+            "🔍 Ejecutando escaneo asíncrono, banner grabbing y auditoría TLS/PQC..."
         ):
             try:
                 new_loop = asyncio.new_event_loop()
@@ -626,6 +766,10 @@ def render_port_scanner_tab() -> None:
         st.session_state["scanner_last_results"] = sorted(
             open_ports_data, key=lambda x: x["Puerto"]
         )
+        st.session_state["scanner_last_cbom"] = [
+            asset.model_dump(mode="json") for asset in scanner.last_cbom_assets
+        ]
+        st.session_state["scanner_last_tls_audits"] = list(scanner.last_tls_audits)
         st.session_state["scanner_last_target"] = raw_target
         st.session_state["scanner_last_elapsed"] = elapsed
         if "scanner_last_ai_report" in st.session_state:
@@ -635,6 +779,9 @@ def render_port_scanner_tab() -> None:
         results: List[Dict[str, Any]] = st.session_state[
             "scanner_last_results"
         ]
+        cbom_raw: List[Dict[str, Any]] = st.session_state.get(
+            "scanner_last_cbom", []
+        )
         last_target: str = st.session_state.get("scanner_last_target", "")
         elapsed: float = st.session_state.get("scanner_last_elapsed", 0.0)
         safe_target_file = _safe_filename_part(last_target)
@@ -648,6 +795,23 @@ def render_port_scanner_tab() -> None:
             st.markdown("### 📊 Puertos Abiertos y Hallazgos")
             st.dataframe(df, use_container_width=True)
 
+            cbom_rows = _build_cbom_table_rows(cbom_raw)
+            if cbom_rows:
+                st.markdown("### 🔐 Inventario Criptográfico (CBOM) y Preparación Post-Cuántica")
+                pqc_ready_total = sum(1 for c in cbom_raw if c.get("pqc_ready"))
+                pqc_high_risk = sum(
+                    1
+                    for c in cbom_raw
+                    if str(c.get("quantum_risk_level", "")).upper() == "HIGH"
+                )
+                kpi1, kpi2, kpi3 = st.columns(3)
+                kpi1.metric("Endpoints TLS Auditados", len(cbom_rows))
+                kpi2.metric("Listos para PQC (ML-KEM)", f"{pqc_ready_total}/{len(cbom_rows)}")
+                kpi3.metric("Riesgo Cuántico Alto", pqc_high_risk)
+
+                df_cbom = pd.DataFrame(cbom_rows)
+                st.dataframe(df_cbom, use_container_width=True)
+
             ai_report_content: str = st.session_state.get(
                 "scanner_last_ai_report", ""
             )
@@ -656,17 +820,25 @@ def render_port_scanner_tab() -> None:
                 with st.spinner(
                     "🤖 Analizando superficie de ataque y redactando informe técnico detallado..."
                 ):
+                    cbom_context = ""
+                    if cbom_rows:
+                        cbom_context = (
+                            "\n\nInventario Criptográfico (CBOM) y Postura Post-Cuántica (PQC) detectada:\n"
+                            f"{pd.DataFrame(cbom_rows).to_string(index=False)}\n"
+                        )
+
                     prompt_ai = (
                         f"Actúa como un Arquitecto Senior de Ciberseguridad y Pentester. Analiza en profundidad los siguientes "
-                        f"puertos abiertos y banners detectados en el objetivo {last_target}:\n"
-                        f"{df.to_string(index=False)}\n\n"
+                        f"puertos abiertos, banners e higiene criptográfica detectados en el objetivo {last_target}:\n"
+                        f"{df.to_string(index=False)}"
+                        f"{cbom_context}\n\n"
                         "Redacta un Informe Técnico y Ejecutivo de Auditoría EXHAUSTIVO y DETALLADO siguiendo estas reglas ESTRICTAS de formato:\n"
                         "1. NO utilices tablas Markdown (nada de barras '|') ni emojis complejos.\n"
                         "2. Utiliza secciones numeradas claras y listas con viñetas simples ('-').\n"
                         "3. Sé sumamente detallado y técnico en cada sección, evitando resúmenes superficiales. Desarrolla:\n"
-                        "   - 1. Resumen Ejecutivo e Impacto de Negocio (evaluación global de exposición y riesgos normativos como ISO 27001 / PCI-DSS).\n"
-                        "   - 2. Análisis Técnico Profundo por Puerto y Banner (versiones exactas, CVEs asociados, vectores de explotación paso a paso e impacto real).\n"
-                        "   - 3. Guía Técnica de Hardening y Remediación (incluye parámetros exactos de configuración, archivos a modificar y comandos específicos de mitigación en Linux/Firewall).\n"
+                        "   - 1. Resumen Ejecutivo e Impacto de Negocio (evaluación global de exposición, riesgo 'Harvest Now, Decrypt Later' y cumplimiento normativo ISO 27001 / PCI-DSS / NIST PQC).\n"
+                        "   - 2. Análisis Técnico Profundo por Puerto, Banner y Criptografía (versiones exactas, CVEs asociados, debilidades TLS/certificados y preparación Post-Cuántica).\n"
+                        "   - 3. Guía Técnica de Hardening y Remediación (incluye parámetros exactos de configuración TLS 1.3, grupos híbridos X25519MLKEM768, archivos a modificar y comandos específicos de mitigación).\n"
                         "   - 4. Estrategia de Detección y Monitoreo (qué logs revisar, reglas de alerta o indicadores de compromiso).\n"
                         "   - 5. Hoja de Ruta y Plan de Acción Priorizado (corto, mediano y largo plazo con responsables sugeridos)."
                     )
@@ -707,6 +879,7 @@ def render_port_scanner_tab() -> None:
                         "target": last_target,
                         "elapsed_seconds": elapsed,
                         "results": results,
+                        "cbom_inventory": cbom_raw,
                         "ai_report": ai_report_content,
                     },
                     indent=4,
@@ -721,7 +894,7 @@ def render_port_scanner_tab() -> None:
             elif export_format == "Word (.docx)":
                 try:
                     docx_bytes = _build_docx_bytes(
-                        last_target, elapsed, results, ai_report_content
+                        last_target, elapsed, results, ai_report_content, cbom_rows
                     )
                     st.download_button(
                         label="⬇️ Descargar Reporte en Word (.docx)",
@@ -736,7 +909,7 @@ def render_port_scanner_tab() -> None:
             elif export_format == "PDF":
                 try:
                     pdf_bytes = _build_pdf_bytes(
-                        last_target, elapsed, results, ai_report_content
+                        last_target, elapsed, results, ai_report_content, cbom_rows
                     )
                     st.download_button(
                         label="⬇️ Descargar Reporte en PDF",
@@ -751,7 +924,7 @@ def render_port_scanner_tab() -> None:
             elif export_format == "HTML Interactivo (.html)":
                 try:
                     html_content = _build_html_report(
-                        last_target, elapsed, results, ai_report_content
+                        last_target, elapsed, results, ai_report_content, cbom_rows
                     )
                     st.download_button(
                         label="⬇️ Descargar Reporte HTML Corporativo Avanzado (.html)",
