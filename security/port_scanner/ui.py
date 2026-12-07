@@ -1,7 +1,7 @@
 """
 Interfaz visual para el Escáner de Puertos TCP de ATOMUM con Banner Grabbing,
 resolución previa de DNS, correlación de CVEs, auditoría TLS/Post-Cuántica (CBOM),
-criticidad por colores, Resumen Ejecutivo con IA (Gemini) y Exportación Multiformato.
+detección de WAF/filtros de borde, Resumen Ejecutivo con IA (Gemini) y Exportación Multiformato.
 """
 
 import asyncio
@@ -12,7 +12,7 @@ import os
 import re
 import socket
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 import streamlit as st
@@ -41,12 +41,19 @@ def call_gemini_api(prompt: str) -> str:
 
 
 HIGH_RISK_PORTS = {21, 22, 23, 445, 1433, 3389, 6379, 27017}
-MEDIUM_RISK_PORTS = {80, 443, 3000, 3306, 5432, 8000, 8080, 8443, 9443}
+MEDIUM_RISK_PORTS = {80, 443, 3000, 3001, 3306, 5432, 8000, 8080, 8443, 9443}
+TOP_COMMON_PORTS = (
+    "21,22,23,25,53,80,110,135,139,143,443,445,465,587,636,993,995,"
+    "1433,1521,2049,2375,2376,3000,3001,3306,3389,5000,5432,5601,5900,"
+    "6379,7001,8000,8008,8080,8081,8443,8888,9000,9090,9200,9443,27017"
+)
 
 
-def _classify_risk(port: int, vulns_text: str) -> str:
-    """Clasifica el riesgo combinando exposición por puerto, CVEs y postura TLS/PQC."""
+def _classify_risk(port: int, vulns_text: str, banner_text: str = "") -> str:
+    """Clasifica el riesgo combinando exposición por puerto, evidencia en capa 7, CVEs y postura TLS/PQC."""
     vulns_upper = vulns_text.upper()
+    banner_clean = (banner_text or "").strip()
+
     high_tokens = (
         "CRÍTICO",
         "BACKDOOR",
@@ -62,6 +69,13 @@ def _classify_risk(port: int, vulns_text: str) -> str:
     if port in HIGH_RISK_PORTS or any(token in vulns_upper for token in high_tokens):
         return "🔴 Alto"
 
+    # Si el puerto no devolvió banner en capa 7 (posible TCP SYN Proxy / filtro perimetral),
+    # evitar falsos positivos en rojo y clasificar como riesgo moderado sujeto a verificación.
+    if "POSIBLE FILTRO PERIMETRAL" in vulns_upper or (
+        banner_clean in {"", "Desconocido"} and port not in HIGH_RISK_PORTS
+    ):
+        return "🟡 Medio"
+
     medium_tokens = (
         "CVE-",
         "VERIFICAR",
@@ -71,6 +85,7 @@ def _classify_risk(port: int, vulns_text: str) -> str:
         "CERT_EXPIRING_SOON",
         "PQC:HIGH",
         "PQC:MEDIUM",
+        "PROTEGIDO POR",
     )
     if port in MEDIUM_RISK_PORTS or any(token in vulns_upper for token in medium_tokens):
         return "🟡 Medio"
@@ -127,7 +142,7 @@ def _build_docx_bytes(
     elapsed: float,
     results: List[Dict[str, Any]],
     ai_report: str,
-    cbom_rows: Optional_List = None,
+    cbom_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> bytes:
     from docx import Document
 
@@ -142,10 +157,11 @@ def _build_docx_bytes(
     doc.add_heading("Hallazgos de Puertos Abiertos", level=1)
     for r in results:
         clean_risk = _clean_risk_label(str(r["Riesgo"])).upper()
+        latency_str = f" | Latencia: {r['Latencia (ms)']}ms" if "Latencia (ms)" in r else ""
         doc.add_paragraph(
             f"Puerto: {r['Puerto']} | Estado: {r['Estado']} | Servicio: {r['Servicio']} | "
-            f"SO: {r['SO Estimado']} | Riesgo: [{clean_risk}] | Versión: {r['Banner / Versión']} | "
-            f"Riesgos/CVEs: {r['CVEs / Riesgos']}",
+            f"SO: {r['SO Estimado']}{latency_str} | Riesgo: [{clean_risk}] | "
+            f"Versión: {r['Banner / Versión']} | Riesgos/CVEs: {r['CVEs / Riesgos']}",
             style="List Bullet",
         )
 
@@ -213,7 +229,7 @@ def _build_pdf_bytes(
     elapsed: float,
     results: List[Dict[str, Any]],
     ai_report: str,
-    cbom_rows: Optional_List = None,
+    cbom_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> bytes:
     from fpdf import FPDF
 
@@ -245,7 +261,8 @@ def _build_pdf_bytes(
     pdf.set_font("Arial", "", 9)
     for r in results:
         clean_risk = _clean_risk_label(str(r["Riesgo"])).upper()
-        line = f"Port: {r['Puerto']} | Serv: {r['Servicio']} | OS: {r['SO Estimado']} | Risk: [{clean_risk}]"
+        lat = f" | {r['Latencia (ms)']}ms" if "Latencia (ms)" in r else ""
+        line = f"Port: {r['Puerto']} | Serv: {r['Servicio']} | OS: {r['SO Estimado']}{lat} | Risk: [{clean_risk}]"
         safe_line = line.encode("latin-1", "replace").decode("latin-1")
         pdf.cell(190, 6, safe_line, ln=True)
 
@@ -301,7 +318,7 @@ def _build_html_report(
     elapsed: float,
     results: List[Dict[str, Any]],
     ai_report: str,
-    cbom_rows: Optional_List = None,
+    cbom_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     cbom_rows = cbom_rows or []
     total_ports_count = len(results)
@@ -339,13 +356,15 @@ def _build_html_report(
         safe_os = html.escape(str(r["SO Estimado"]), quote=True)
         safe_banner = html.escape(str(r["Banner / Versión"]), quote=True)
         safe_vulns = html.escape(str(r["CVEs / Riesgos"]), quote=True)
+        lat_val = r.get("Latencia (ms)")
+        lat_html = f" | Latencia: {html.escape(str(lat_val), quote=True)} ms" if lat_val is not None else ""
 
         port_cards_html += (
             f'<div class="port-card">'
             f"<div>"
             f'<span class="port-badge">Puerto {safe_port} ({safe_service})</span><br>'
             f'<span style="font-size: 13px; color: var(--text-muted);">'
-            f"SO Estimado: {safe_os} | Versión: {safe_banner}"
+            f"SO Estimado: {safe_os}{lat_html} | Versión: {safe_banner}"
             f"</span><br>"
             f'<span style="font-size: 12px; color: var(--text-muted);">'
             f"CVEs / Riesgos: {safe_vulns}"
@@ -532,14 +551,11 @@ Objetivo analizado: <strong style="color: var(--accent-blue);">{safe_target}</st
 {cbom_section_html}
 {ai_section_html}
 <footer>
-ATOMUM Modular Core v5.1 &bull; Motor Activo: Gemini AI Engine &bull; Auditoría Autónoma &amp; Post-Cuántica (CBOM)
+ATOMUM Modular Core v5.2 &bull; Motor Activo: Gemini AI Engine &bull; Auditoría Autónoma &amp; Post-Cuántica (CBOM)
 </footer>
 </div>
 </body>
 </html>"""
-
-
-Optional_List = List[Dict[str, Any]] | None
 
 
 def _build_cbom_table_rows(cbom_assets: List[Any]) -> List[Dict[str, Any]]:
@@ -577,8 +593,8 @@ def render_port_scanner_tab() -> None:
         "🛡️ Escáner de Puertos, Banners & Auditoría Criptográfica Post-Cuántica (CBOM)"
     )
     st.markdown(
-        "Auditoría asíncrona TCP con resolución previa de DNS, banner grabbing en doble pasada, "
-        "inspección profunda TLS/PQC (ML-KEM/Kyber), inventario CBOM y análisis ejecutivo con IA."
+        "Auditoría asíncrona TCP con resolución previa de DNS, sonda adaptativa HTTP/TLS, "
+        "inspección profunda PQC (ML-KEM/Kyber), inventario CBOM y análisis ejecutivo con IA."
     )
 
     with st.form("port_scanner_form"):
@@ -598,6 +614,7 @@ def render_port_scanner_tab() -> None:
             "Perfil de Ejecución",
             options=[
                 "⚡ Estándar / Personalizado (Rango definido arriba)",
+                "🎯 Top Puertos Críticos y Web (43 puertos esenciales en segundos)",
                 "🚀 Full Scan (Todos los 65.535 puertos a alta concurrencia)",
                 "🦁 Modo Animal / Sigiloso (Barrido completo de 65.535 puertos con baja concurrencia y mayor timeout)",
             ],
@@ -666,13 +683,18 @@ def render_port_scanner_tab() -> None:
                 f"**Aliases / CNAME:** `{aliases_str}`\n\n**Todas las IPs:** `{ips_str}`"
             )
 
-        if "Full Scan" in scan_profile:
+        if "Top Puertos" in scan_profile:
+            ports_list = parse_port_range(TOP_COMMON_PORTS)
+            effective_concurrency = max(concurrency, 100)
+            effective_timeout = timeout
+        elif "Full Scan" in scan_profile:
             ports_list = list(range(1, 65536))
             effective_concurrency = max(concurrency, 500)
             effective_timeout = timeout
+            est_sec = int((65535 / effective_concurrency) * effective_timeout)
             st.warning(
-                f"🚀 Full Scan activado: auditando los 65.535 puertos a velocidad máxima "
-                f"(concurrencia={effective_concurrency})."
+                f"🚀 Full Scan activado: auditando los 65.535 puertos (concurrencia={effective_concurrency}, "
+                f"tiempo estimado máximo ~{est_sec}s si hay puertos filtrados)."
             )
         elif "Modo Animal" in scan_profile:
             ports_list = list(range(1, 65536))
@@ -681,7 +703,7 @@ def render_port_scanner_tab() -> None:
             st.warning(
                 f"🦁 Modo Animal activado: barrido completo de 65.535 puertos con concurrencia reducida "
                 f"({effective_concurrency}) y timeout extendido ({effective_timeout}s). "
-                f"Este proceso demorará unos minutos."
+                f"Este proceso demorará varios minutos."
             )
         else:
             effective_concurrency = concurrency
@@ -720,7 +742,8 @@ def render_port_scanner_tab() -> None:
             vulns_str = (
                 vulns if isinstance(vulns, str) else ", ".join(vulns)
             )
-            risk = _classify_risk(port, vulns_str)
+            banner_clean = banner or "Desconocido"
+            risk = _classify_risk(port, vulns_str, banner_clean)
             open_ports_data.append(
                 {
                     "Puerto": port,
@@ -728,7 +751,7 @@ def render_port_scanner_tab() -> None:
                     "Servicio": service,
                     "SO Estimado": os_guess,
                     "Riesgo": risk,
-                    "Banner / Versión": banner or "Desconocido",
+                    "Banner / Versión": banner_clean,
                     "CVEs / Riesgos": vulns_str,
                 }
             )
@@ -746,7 +769,7 @@ def render_port_scanner_tab() -> None:
 
         start_time = datetime.now()
         with st.spinner(
-            "🔍 Ejecutando escaneo asíncrono, banner grabbing y auditoría TLS/PQC..."
+            "🔍 Ejecutando escaneo asíncrono, sonda adaptativa HTTP/TLS y auditoría PQC..."
         ):
             try:
                 new_loop = asyncio.new_event_loop()
@@ -761,6 +784,13 @@ def render_port_scanner_tab() -> None:
                     f"❌ Error crítico durante la ejecución del escáner: {ex}"
                 )
                 return
+
+        # Enriquecer cada puerto abierto con la latencia real registrada en scanner.last_port_metrics
+        port_metrics = getattr(scanner, "last_port_metrics", {})
+        for row in open_ports_data:
+            m = port_metrics.get(row["Puerto"], {})
+            if "latency_ms" in m:
+                row["Latencia (ms)"] = m["latency_ms"]
 
         elapsed = (datetime.now() - start_time).total_seconds()
         st.session_state["scanner_last_results"] = sorted(
@@ -796,8 +826,8 @@ def render_port_scanner_tab() -> None:
             st.dataframe(df, use_container_width=True)
 
             cbom_rows = _build_cbom_table_rows(cbom_raw)
+            st.markdown("### 🔐 Inventario Criptográfico (CBOM) y Preparación Post-Cuántica")
             if cbom_rows:
-                st.markdown("### 🔐 Inventario Criptográfico (CBOM) y Preparación Post-Cuántica")
                 pqc_ready_total = sum(1 for c in cbom_raw if c.get("pqc_ready"))
                 pqc_high_risk = sum(
                     1
@@ -811,6 +841,11 @@ def render_port_scanner_tab() -> None:
 
                 df_cbom = pd.DataFrame(cbom_rows)
                 st.dataframe(df_cbom, use_container_width=True)
+            else:
+                st.info(
+                    "ℹ️ Ninguno de los puertos abiertos respondió con protocolo TLS/SSL activo; "
+                    "no se registraron activos criptográficos en el CBOM."
+                )
 
             ai_report_content: str = st.session_state.get(
                 "scanner_last_ai_report", ""
@@ -835,7 +870,8 @@ def render_port_scanner_tab() -> None:
                         "Redacta un Informe Técnico y Ejecutivo de Auditoría EXHAUSTIVO y DETALLADO siguiendo estas reglas ESTRICTAS de formato:\n"
                         "1. NO utilices tablas Markdown (nada de barras '|') ni emojis complejos.\n"
                         "2. Utiliza secciones numeradas claras y listas con viñetas simples ('-').\n"
-                        "3. Sé sumamente detallado y técnico en cada sección, evitando resúmenes superficiales. Desarrolla:\n"
+                        "3. Distingue explícitamente entre hallazgos confirmados en capa 7 (banners/TLS) y puertos abiertos sin respuesta en capa 7 (posibles filtros perimetrales o TCP SYN Proxy).\n"
+                        "4. Sé sumamente detallado y técnico en cada sección, evitando resúmenes superficiales. Desarrolla:\n"
                         "   - 1. Resumen Ejecutivo e Impacto de Negocio (evaluación global de exposición, riesgo 'Harvest Now, Decrypt Later' y cumplimiento normativo ISO 27001 / PCI-DSS / NIST PQC).\n"
                         "   - 2. Análisis Técnico Profundo por Puerto, Banner y Criptografía (versiones exactas, CVEs asociados, debilidades TLS/certificados y preparación Post-Cuántica).\n"
                         "   - 3. Guía Técnica de Hardening y Remediación (incluye parámetros exactos de configuración TLS 1.3, grupos híbridos X25519MLKEM768, archivos a modificar y comandos específicos de mitigación).\n"
