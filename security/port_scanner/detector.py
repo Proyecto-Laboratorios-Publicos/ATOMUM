@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import asdict, dataclass, field
+from enum import Enum
 import ssl
 import time
-from dataclasses import dataclass, field
-from enum import Enum
 from typing import Dict, List, Optional
 
 from security.cve_cbom import CBOMAnalyzer
+from .tls_auditor import TLSAuditor
 
 
 class PortState(str, Enum):
@@ -38,8 +39,8 @@ class ScanSummary:
     anomaly_reason: Optional[str] = None
 
 
-TLS_PORTS = {443, 465, 636, 853, 993, 995, 8443}
-HTTP_PORTS = {80, 443, 8000, 8080, 8443}
+TLS_PORTS = {443, 465, 636, 853, 993, 995, 3389, 5432, 6379, 8443, 9443}
+HTTP_PORTS = {80, 443, 8000, 8080, 8443, 9443}
 
 
 def _sanitize_banner(raw: str, max_len: int = 240) -> str:
@@ -59,7 +60,9 @@ class HardenedPortDetector:
         per_probe_delay: float = 0.02,
         anomaly_open_threshold: int = 25,
         enable_active_probe: bool = True,
+        enable_tls_audit: bool = True,
         crypto_analyzer: Optional[CBOMAnalyzer] = None,
+        tls_auditor: Optional[TLSAuditor] = None,
     ) -> None:
         self.timeout = max(0.2, timeout)
         self.banner_timeout = max(0.1, banner_timeout)
@@ -67,7 +70,9 @@ class HardenedPortDetector:
         self.per_probe_delay = max(0.0, per_probe_delay)
         self.anomaly_open_threshold = max(1, anomaly_open_threshold)
         self.enable_active_probe = enable_active_probe
+        self.enable_tls_audit = enable_tls_audit
         self._crypto_analyzer = crypto_analyzer or CBOMAnalyzer()
+        self._tls_auditor = tls_auditor or TLSAuditor(timeout=max(2.0, self.timeout))
 
     def _build_ssl_context(self, verify: bool = True) -> ssl.SSLContext:
         ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
@@ -128,20 +133,38 @@ class HardenedPortDetector:
             await self._close_writer(writer)
             raise
 
-    def _attach_cbom_metadata(self, host: str, port: int, meta: Dict[str, object]) -> None:
+    async def _attach_cbom_metadata(self, host: str, port: int, meta: Dict[str, object]) -> None:
+        """Ejecuta auditoría TLS/PQC profunda si está habilitada y adjunta el CBOMAsset a meta."""
         if not (meta.get("tls_version") or meta.get("cipher_suite")):
             return
+
+        observed_payload: Dict[str, object] = {
+            "host": host,
+            "port": port,
+            "tls_version": meta.get("tls_version"),
+            "cipher_suite": meta.get("cipher_suite"),
+        }
+
+        if self.enable_tls_audit:
+            try:
+                tls_audit = await self._tls_auditor.audit_endpoint(host=host, port=port)
+                if tls_audit.tls_supported:
+                    audit_dict = asdict(tls_audit)
+                    meta["tls_audit"] = audit_dict
+                    observed_payload = audit_dict
+            except Exception:
+                pass
+
         try:
             cbom_asset = self._crypto_analyzer.inspect_crypto_observation(
                 target=host,
-                observed_crypto={
-                    "tls_version": meta.get("tls_version"),
-                    "cipher_suite": meta.get("cipher_suite"),
-                },
+                observed_crypto=observed_payload,
                 port=port,
                 protocol="tls",
             )
             meta["cbom"] = cbom_asset.model_dump(mode="json")
+            meta["pqc_ready"] = cbom_asset.pqc_ready
+            meta["quantum_risk_level"] = cbom_asset.quantum_risk_level
         except Exception:
             pass
 
@@ -163,7 +186,7 @@ class HardenedPortDetector:
                 ]
                 if lines:
                     meta["probe_mode"] = "passive"
-                    self._attach_cbom_metadata(host, port, meta)
+                    await self._attach_cbom_metadata(host, port, meta)
                     return _sanitize_banner(lines[0])
         except (asyncio.TimeoutError, TimeoutError, OSError):
             pass
@@ -189,16 +212,21 @@ class HardenedPortDetector:
                             (ln for ln in lines if ln.lower().startswith("server:")),
                             None,
                         )
-                        self._attach_cbom_metadata(host, port, meta)
+                        await self._attach_cbom_metadata(host, port, meta)
                         return _sanitize_banner(server_hdr or lines[0])
             except (asyncio.TimeoutError, TimeoutError, OSError):
                 pass
 
         if meta.get("tls_version"):
             meta["probe_mode"] = "tls_handshake"
-            self._attach_cbom_metadata(host, port, meta)
+            await self._attach_cbom_metadata(host, port, meta)
             cert_status = "cert_ok" if meta.get("tls_cert_verified") else "cert_unverified"
-            return _sanitize_banner(f"TLS {meta['tls_version']} ({cert_status})")
+            pqc_status = (
+                "PQC:OK"
+                if meta.get("pqc_ready")
+                else f"PQC:{meta.get('quantum_risk_level', 'HIGH')}"
+            )
+            return _sanitize_banner(f"TLS {meta['tls_version']} ({cert_status} | {pqc_status})")
 
         return None
 
