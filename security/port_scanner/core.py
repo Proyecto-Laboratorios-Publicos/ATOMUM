@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import asdict
 from pathlib import Path
+import re
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.governance import (
@@ -51,6 +53,21 @@ COMMON_SERVICE_MAP = {
 }
 
 TLS_PORTS = {443, 465, 636, 993, 995, 3389, 5432, 6379, 8443, 9443}
+HTTP_CANDIDATE_PORTS = {80, 81, 85, 443, 3000, 3001, 5000, 8000, 8008, 8080, 8081, 8443, 8888, 9000, 9090, 9443}
+
+WAF_SIGNATURES = {
+    "cf-ray": "Cloudflare WAF/CDN",
+    "cloudflare": "Cloudflare WAF/CDN",
+    "akamai": "Akamai Edge/WAF",
+    "x-akamai": "Akamai Edge/WAF",
+    "x-iinfo": "Imperva Incapsula WAF",
+    "incapsula": "Imperva Incapsula WAF",
+    "x-sucuri": "Sucuri WAF",
+    "awselb": "AWS ELB/WAF",
+    "x-amz-cf": "AWS CloudFront",
+    "bigip": "F5 BIG-IP",
+    "f5": "F5 BIG-IP",
+}
 
 
 def _find_cpe_database() -> Optional[Path]:
@@ -69,12 +86,30 @@ def _find_cpe_database() -> Optional[Path]:
     return None
 
 
-def _guess_os_and_service(port: int, banner: Optional[str]) -> Tuple[str, str]:
-    """Estima servicio y posible sistema operativo a partir del puerto y banner."""
+def _detect_waf_signature(raw_headers_or_banner: Optional[str]) -> Optional[str]:
+    """Identifica presencia de WAF, CDN o balanceador perimetral en cabeceras HTTP."""
+    if not raw_headers_or_banner:
+        return None
+    lowered = raw_headers_or_banner.lower()
+    for sig, label in WAF_SIGNATURES.items():
+        if sig in lowered:
+            return label
+    return None
+
+
+def _guess_os_and_service(
+    port: int,
+    banner: Optional[str],
+    observed_crypto: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, str]:
+    """Estima servicio y posible sistema operativo a partir del puerto, banner y telemetría TLS."""
     service = COMMON_SERVICE_MAP.get(port, f"TCP/{port}")
     banner_text = (banner or "").strip()
     banner_lower = banner_text.lower()
     os_guess = "Desconocido"
+
+    if observed_crypto and observed_crypto.get("tls_supported") and port not in TLS_PORTS:
+        service = f"HTTPS/TLS ({port})"
 
     if "ubuntu" in banner_lower:
         os_guess = "Linux (Ubuntu)"
@@ -93,14 +128,18 @@ def _guess_os_and_service(port: int, banner: Optional[str]) -> Tuple[str, str]:
 
     if banner_text:
         first_token = banner_text.split()[0]
-        if "/" in first_token and port in COMMON_SERVICE_MAP:
+        if "/" in first_token and not first_token.startswith("HTTP/") and port in COMMON_SERVICE_MAP:
             service = f"{service} ({first_token})"
 
     return service, os_guess
 
 
-def _check_known_vulnerabilities(port: int, banner: Optional[str]) -> str:
-    """Heurística rápida de riesgos/CVEs conocidos por puerto y banner."""
+def _check_known_vulnerabilities(
+    port: int,
+    banner: Optional[str],
+    has_layer7_response: bool = False,
+) -> str:
+    """Heurística rápida de riesgos/CVEs conocidos por puerto, banner y respuesta en capa 7."""
     findings: List[str] = []
     b = (banner or "").lower()
 
@@ -127,11 +166,18 @@ def _check_known_vulnerabilities(port: int, banner: Optional[str]) -> str:
     if "apache/2.2" in b or "apache/2.4.49" in b or "apache/2.4.50" in b:
         findings.append("Versión de Apache con historial de CVEs relevantes (verificar actualización)")
 
+    waf_detected = _detect_waf_signature(banner)
+    if waf_detected:
+        findings.append(f"Perímetro protegido por {waf_detected}")
+    elif not has_layer7_response and port not in COMMON_SERVICE_MAP:
+        findings.append("Posible filtro perimetral / TCP SYN Proxy (sin banner en capa 7)")
+
     return " | ".join(findings) if findings else "Sin CVE crítico directo en heurística base"
 
 
 class PortScanner:
-    """Escáner TCP asíncrono v5.1 con gobernanza de alcance, auditoría TLS/PQC y correlación CPE/CBOM."""
+    """Escáner TCP asíncrono v5.2 con gobernanza de alcance, sonda adaptativa HTTP/TLS,
+    detección de anomalías de borde y auditoría Post-Cuántica (CBOM)."""
 
     def __init__(
         self,
@@ -163,6 +209,7 @@ class PortScanner:
         self._cpe_repo: Optional[OfflineCPERepository] = self._load_cpe_repo(cpe_db_path)
         self.last_cbom_assets: List[CBOMAsset] = []
         self.last_tls_audits: List[Dict[str, Any]] = []
+        self.last_port_metrics: Dict[int, Dict[str, Any]] = {}
 
     def _load_cpe_repo(self, cpe_db_path: Optional[str | Path]) -> Optional[OfflineCPERepository]:
         target_path = Path(cpe_db_path) if cpe_db_path else _find_cpe_database()
@@ -195,9 +242,15 @@ class PortScanner:
             if not allowed:
                 raise ScopeViolation(reason)
 
-    async def _probe_tls_metadata(self, host: str, port: int) -> Optional[Dict[str, Any]]:
-        """Ejecuta auditoría TLS completa (certificado, suites débiles y sonda PQC) en puertos candidatos."""
-        if port not in TLS_PORTS:
+    async def _probe_tls_metadata(
+        self,
+        host: str,
+        port: int,
+        force_probe: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Ejecuta auditoría TLS completa (certificado, suites débiles y sonda PQC) en puertos candidatos
+        o cuando una sonda de respaldo detecta TLS sobre un puerto no estándar."""
+        if not force_probe and port not in TLS_PORTS:
             return None
         try:
             audit_result = await self._tls_auditor.audit_endpoint(host=host, port=port)
@@ -209,51 +262,76 @@ class PortScanner:
         except Exception:
             return None
 
+    @staticmethod
+    def _extract_http_summary(raw_response: str) -> str:
+        """Extrae la cabecera más informativa (Server, X-Powered-By, Location o Status HTTP)."""
+        lines = [ln.strip() for ln in raw_response.splitlines() if ln.strip()]
+        if not lines:
+            return ""
+        status_line = lines[0]
+        headers_map: Dict[str, str] = {}
+        for ln in lines[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                headers_map[k.strip().lower()] = v.strip()
+
+        parts: List[str] = []
+        if "server" in headers_map:
+            parts.append(f"Server: {headers_map['server']}")
+        if "x-powered-by" in headers_map:
+            parts.append(f"X-Powered-By: {headers_map['x-powered-by']}")
+        if "location" in headers_map and status_line.startswith("HTTP/"):
+            parts.append(f"{status_line.split(' ', 1)[-1]} -> {headers_map['location']}")
+        elif status_line.startswith("HTTP/") and not parts:
+            parts.append(status_line)
+
+        waf = _detect_waf_signature(raw_response)
+        if waf and waf not in " ".join(parts):
+            parts.append(f"WAF: {waf}")
+
+        return " | ".join(parts)[:240] if parts else lines[0][:240]
+
     async def _grab_banner(
         self,
         host: str,
         port: int,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
-    ) -> Optional[str]:
+    ) -> Tuple[Optional[str], bool]:
+        """Intenta lectura pasiva rápida y luego sonda HTTP adaptativa.
+        Retorna (banner_o_cabecera, hubo_respuesta_capa_7)."""
+        # 1. Lectura pasiva rápida (SSH, FTP, SMTP, Redis, banners directos)
+        passive_wait = min(self.banner_timeout, 0.45)
         try:
-            data = await asyncio.wait_for(reader.read(256), timeout=self.banner_timeout)
+            data = await asyncio.wait_for(reader.read(256), timeout=passive_wait)
             if data:
-                lines = [
-                    ln.strip()
-                    for ln in data.decode("utf-8", errors="replace").splitlines()
-                    if ln.strip()
-                ]
-                if lines:
-                    return lines[0][:240]
+                decoded = data.decode("utf-8", errors="replace").strip()
+                if decoded:
+                    first_line = next((ln.strip() for ln in decoded.splitlines() if ln.strip()), "")
+                    if first_line:
+                        return first_line[:240], True
         except Exception:
             pass
 
-        if port in {80, 443, 8000, 8080, 8443}:
+        # 2. Sonda HTTP HEAD para puertos web o puertos altos sin banner pasivo
+        if port in HTTP_CANDIDATE_PORTS or port >= 1024:
             try:
                 probe = (
                     f"HEAD / HTTP/1.1\r\nHost: {host}\r\n"
-                    f"User-Agent: ATOMUM-Scanner/5.0\r\nConnection: close\r\n\r\n"
+                    f"User-Agent: ATOMUM-Scanner/5.2\r\nConnection: close\r\n\r\n"
                 ).encode("utf-8", errors="ignore")
                 writer.write(probe)
                 await writer.drain()
-                data = await asyncio.wait_for(reader.read(512), timeout=self.banner_timeout)
+                data = await asyncio.wait_for(reader.read(1024), timeout=self.banner_timeout)
                 if data:
-                    lines = [
-                        ln.strip()
-                        for ln in data.decode("utf-8", errors="replace").splitlines()
-                        if ln.strip()
-                    ]
-                    if lines:
-                        server_hdr = next(
-                            (ln for ln in lines if ln.lower().startswith("server:")),
-                            None,
-                        )
-                        return (server_hdr or lines[0])[:240]
+                    decoded = data.decode("utf-8", errors="replace")
+                    summary = self._extract_http_summary(decoded)
+                    if summary:
+                        return summary, True
             except Exception:
                 pass
 
-        return None
+        return None, False
 
     def _enrich_vulns(
         self,
@@ -313,15 +391,40 @@ class PortScanner:
             if self.emergency_stop is not None and self.emergency_stop.halted:
                 return
             writer: Optional[asyncio.StreamWriter] = None
+            start_ts = time.perf_counter()
             try:
                 reader, writer = await asyncio.wait_for(
                     asyncio.open_connection(host=host, port=port),
                     timeout=self.timeout,
                 )
-                banner = await self._grab_banner(host=host, port=port, reader=reader, writer=writer)
-                observed_crypto = await self._probe_tls_metadata(host=host, port=port)
-                service, os_guess = _guess_os_and_service(port=port, banner=banner)
-                base_vulns = _check_known_vulnerabilities(port=port, banner=banner)
+                latency_ms = round((time.perf_counter() - start_ts) * 1000, 2)
+
+                banner, has_l7 = await self._grab_banner(
+                    host=host, port=port, reader=reader, writer=writer
+                )
+
+                # Si es puerto TLS estándar O si no hubo respuesta en texto plano (posible HTTPS en puerto alto),
+                # lanzamos la auditoría TLS / Post-Cuántica
+                should_probe_tls = (port in TLS_PORTS) or (not has_l7)
+                observed_crypto = await self._probe_tls_metadata(
+                    host=host,
+                    port=port,
+                    force_probe=should_probe_tls,
+                )
+                if observed_crypto and observed_crypto.get("tls_supported"):
+                    has_l7 = True
+                    if not banner:
+                        tls_ver = observed_crypto.get("tls_version") or "TLS"
+                        cn_match = re.search(r"CN=([^,]+)", str(observed_crypto.get("cert_subject") or ""))
+                        cn_label = f" | CN={cn_match.group(1)}" if cn_match else ""
+                        banner = f"{tls_ver} Handshake{cn_label}"
+
+                service, os_guess = _guess_os_and_service(
+                    port=port, banner=banner, observed_crypto=observed_crypto
+                )
+                base_vulns = _check_known_vulnerabilities(
+                    port=port, banner=banner, has_layer7_response=has_l7
+                )
                 vulns = self._enrich_vulns(
                     host=host,
                     port=port,
@@ -329,6 +432,13 @@ class PortScanner:
                     base_vulns=base_vulns,
                     observed_crypto=observed_crypto,
                 )
+
+                self.last_port_metrics[port] = {
+                    "latency_ms": latency_ms,
+                    "has_layer7_response": has_l7,
+                    "tls_supported": bool(observed_crypto and observed_crypto.get("tls_supported")),
+                    "waf_detected": _detect_waf_signature(banner),
+                }
 
                 if self.on_open is not None:
                     result: BannerResult = (
@@ -360,5 +470,6 @@ class PortScanner:
         self._check_governance(host=host, port=unique_ports[0] if len(unique_ports) == 1 else None)
         self.last_cbom_assets = []
         self.last_tls_audits = []
+        self.last_port_metrics = {}
         tasks = [asyncio.create_task(self._probe_port(host=host, port=p)) for p in unique_ports]
         await asyncio.gather(*tasks, return_exceptions=True)
