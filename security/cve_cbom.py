@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -34,8 +35,12 @@ class CBOMAsset(BaseModel):
     key_algorithm: Optional[str] = None
     key_bits: Optional[int] = None
     signature_algorithm: Optional[str] = None
+    key_exchange_group: Optional[str] = None
+    pqc_ready: bool = False
+    quantum_risk_level: str = "HIGH"
     pqc_readiness: str = "needs_assessment"
     posture_flags: List[str] = Field(default_factory=list)
+    remediation_hints: List[str] = Field(default_factory=list)
     cbom_sha256: str = ""
     observed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -52,6 +57,9 @@ class CBOMAsset(BaseModel):
                     "key_algorithm": self.key_algorithm,
                     "key_bits": self.key_bits,
                     "signature_algorithm": self.signature_algorithm,
+                    "key_exchange_group": self.key_exchange_group,
+                    "pqc_ready": self.pqc_ready,
+                    "quantum_risk_level": self.quantum_risk_level,
                     "pqc_readiness": self.pqc_readiness,
                     "posture_flags": self.posture_flags,
                 },
@@ -81,6 +89,17 @@ def _parse_int_safe(raw_value: Any) -> Optional[int]:
         return int(str(raw_value).strip())
     except (TypeError, ValueError):
         return None
+
+
+def _normalize_crypto_payload(raw_payload: Any) -> Dict[str, Any]:
+    """Permite recibir tanto un dict como una instancia dataclass (ej. TLSAuditResult)."""
+    if is_dataclass(raw_payload) and not isinstance(raw_payload, type):
+        return asdict(raw_payload)
+    if isinstance(raw_payload, BaseModel):
+        return raw_payload.model_dump()
+    if isinstance(raw_payload, dict):
+        return raw_payload
+    raise ValueError("observed_crypto debe ser un diccionario, BaseModel o dataclass válido.")
 
 
 class OfflineCPERepository:
@@ -163,7 +182,6 @@ class OfflineCPERepository:
         cleaned = banner_or_text.strip().lower()
         tokens: List[str] = []
 
-        # Patrones típicos tipo producto/versión (ej: nginx/1.24.0, openssh_8.9p1, apache/2.4.58)
         slash_matches = re.findall(
             r"([a-z0-9._-]{2,})[/\s_-]+v?(\d+(?:\.\d+){0,3}[a-z0-9]*)",
             cleaned,
@@ -177,7 +195,6 @@ class OfflineCPERepository:
             if product not in tokens:
                 tokens.append(product)
 
-        # Palabras clave alfanuméricas de respaldo
         for word in re.findall(r"[a-z0-9][a-z0-9._-]{1,28}", cleaned):
             if word not in tokens:
                 tokens.append(word)
@@ -255,77 +272,159 @@ class OfflineCPERepository:
 
 
 class CBOMAnalyzer:
-    """Evalúa postura criptográfica observada para construir entradas de CBOM."""
+    """Evalúa postura criptográfica observada (incluyendo sondas PQC) para construir entradas CBOM."""
 
     _WEAK_TLS = {"SSLV2", "SSLV3", "TLSV1", "TLSV1.0", "TLSV1.1", "TLS 1.0", "TLS 1.1"}
     _DEPRECATED_CIPHERS = ("RC4", "3DES", "DES", "NULL", "EXPORT", "ANON", "MD5")
     _WEAK_SIGS = ("MD2", "MD5", "SHA1", "SHA-1")
 
+    _REMEDIATION_CATALOG = {
+        "DEPRECATED_TLS_VERSION": (
+            "Deshabilitar TLS 1.0/1.1 en el servidor o balanceador; exigir TLS 1.2+ y priorizar TLS 1.3."
+        ),
+        "WEAK_TLS_VERSION": (
+            "Actualizar la configuración TLS para eliminar versiones obsoletas (SSLv3/TLS 1.0/TLS 1.1)."
+        ),
+        "WEAK_CIPHER_SUITE": (
+            "Eliminar suites basadas en CBC, 3DES, RC4 o sin Forward Secrecy; usar AES-256-GCM o ChaCha20-Poly1305."
+        ),
+        "DEPRECATED_CIPHER_TOKEN": (
+            "Sustituir primitivas simétricas heredadas por cifrados AEAD modernos."
+        ),
+        "WEAK_RSA_KEY": (
+            "Rotar certificado X.509 hacia RSA >= 3072 bits o ECDSA P-384 como transición previa a ML-DSA."
+        ),
+        "CERT_EXPIRED": (
+            "Renovar el certificado X.509 expirado y automatizar su ciclo de vida con ACME."
+        ),
+        "NO_PQC_KEY_EXCHANGE": (
+            "Habilitar intercambio de claves híbrido Post-Cuántico (X25519MLKEM768) en OpenSSL 3.5+, Nginx o proxy perimetral."
+        ),
+    }
+
     def inspect_crypto_observation(
         self,
         target: str,
-        observed_crypto: Dict[str, Any],
+        observed_crypto: Any,
         port: Optional[int] = None,
         protocol: Optional[str] = None,
     ) -> CBOMAsset:
-        if not isinstance(observed_crypto, dict):
-            raise ValueError("observed_crypto debe ser un diccionario válido.")
+        data = _normalize_crypto_payload(observed_crypto)
 
-        tls_ver_raw = observed_crypto.get("tls_version")
-        cipher_raw = observed_crypto.get("cipher_suite")
-        key_alg_raw = observed_crypto.get("key_algorithm")
-        key_bits = _parse_int_safe(observed_crypto.get("key_bits"))
-        sig_alg_raw = observed_crypto.get("signature_algorithm")
+        # Compatibilidad dual: esquema clásico y esquema de TLSAuditResult
+        tls_ver_raw = data.get("tls_version") or data.get("negotiated_version")
+        cipher_raw = data.get("cipher_suite")
+        key_alg_raw = data.get("key_algorithm") or data.get("public_key_algo")
+        key_bits = _parse_int_safe(
+            data.get("key_bits") if data.get("key_bits") is not None else data.get("public_key_bits")
+        )
+        sig_alg_raw = data.get("signature_algorithm")
+        kex_group_raw = data.get("key_exchange_group")
+        pqc_ready = bool(data.get("pqc_ready", False))
 
         tls_ver = str(tls_ver_raw).strip() if tls_ver_raw else None
         cipher = str(cipher_raw).strip() if cipher_raw else None
         key_alg = str(key_alg_raw).strip() if key_alg_raw else None
         sig_alg = str(sig_alg_raw).strip() if sig_alg_raw else None
+        kex_group = str(kex_group_raw).strip() if kex_group_raw else None
 
         flags: List[str] = []
+        hints: List[str] = []
 
+        def _add_flag(flag_str: str, rule_key: str) -> None:
+            if flag_str not in flags:
+                flags.append(flag_str)
+            hint = self._REMEDIATION_CATALOG.get(rule_key)
+            if hint and hint not in hints:
+                hints.append(hint)
+
+        # 1. Incorporar hallazgos directos emitidos por TLSAuditor si existen
+        for finding in data.get("findings", []):
+            if not isinstance(finding, dict):
+                continue
+            code = str(finding.get("code", "")).strip()
+            sev = str(finding.get("severity", "")).upper()
+            if code and sev in {"CRITICAL", "HIGH", "MEDIUM"}:
+                _add_flag(f"{code}:{sev}", code)
+
+        # 2. Reglas deterministas sobre telemetría cruda
         if tls_ver and tls_ver.upper() in self._WEAK_TLS:
-            flags.append(f"WEAK_TLS_VERSION:{tls_ver}")
+            _add_flag(f"WEAK_TLS_VERSION:{tls_ver}", "WEAK_TLS_VERSION")
 
         if cipher:
             cipher_upper = cipher.upper()
             for bad in self._DEPRECATED_CIPHERS:
                 if bad in cipher_upper:
-                    flags.append(f"DEPRECATED_CIPHER_TOKEN:{bad}")
+                    _add_flag(f"DEPRECATED_CIPHER_TOKEN:{bad}", "DEPRECATED_CIPHER_TOKEN")
 
         if sig_alg:
             sig_upper = sig_alg.upper()
             for weak_sig in self._WEAK_SIGS:
                 if weak_sig in sig_upper:
-                    flags.append(f"WEAK_SIGNATURE_ALGORITHM:{sig_alg}")
+                    _add_flag(f"WEAK_SIGNATURE_ALGORITHM:{sig_alg}", "WEAK_CIPHER_SUITE")
 
         if key_alg and key_bits is not None:
             alg_upper = key_alg.upper()
             if "RSA" in alg_upper and key_bits < 2048:
-                flags.append(f"WEAK_RSA_KEY_SIZE:{key_bits}b")
+                _add_flag(f"WEAK_RSA_KEY_SIZE:{key_bits}b", "WEAK_RSA_KEY")
             elif ("EC" in alg_upper or "ECDSA" in alg_upper) and key_bits < 256:
-                flags.append(f"WEAK_ECC_KEY_SIZE:{key_bits}b")
+                _add_flag(f"WEAK_ECC_KEY_SIZE:{key_bits}b", "WEAK_RSA_KEY")
+
+        # 3. Evaluación de postura Post-Cuántica (PQC)
+        if not pqc_ready and (tls_ver or cipher or key_alg):
+            _add_flag("NO_PQC_KEY_EXCHANGE:MEDIUM", "NO_PQC_KEY_EXCHANGE")
+
+        # Determinar nivel de riesgo cuántico y estado de preparación
+        explicit_risk = str(data.get("quantum_risk_level", "")).upper().strip()
+        if explicit_risk in {"LOW", "MEDIUM", "HIGH"}:
+            quantum_risk_level = explicit_risk
+        elif pqc_ready:
+            quantum_risk_level = "LOW"
+        elif tls_ver == "TLSv1.3" and not any("WEAK_" in f or "DEPRECATED_" in f for f in flags):
+            quantum_risk_level = "MEDIUM"
+        else:
+            quantum_risk_level = "HIGH"
 
         if not tls_ver and not cipher and not key_alg and not sig_alg:
             pqc_readiness = "no_crypto_telemetry_observed"
-        elif flags:
+        elif pqc_ready and not any("WEAK_" in f or "DEPRECATED_" in f or "CERT_EXPIRED" in f for f in flags):
+            pqc_readiness = "pqc_hybrid_enabled"
+        elif any("WEAK_" in f or "DEPRECATED_" in f or "CERT_EXPIRED" in f for f in flags):
             pqc_readiness = "quantum_vulnerable_or_legacy"
         else:
-            pqc_readiness = "hybrid_or_modern_tls_review"
+            pqc_readiness = "classical_tls_needs_pqc_migration"
 
-        asset_id = f"{target}:{port}" if (port is not None and port > 0) else target
+        resolved_port = port if port is not None else _parse_int_safe(data.get("port"))
+        asset_id = f"{target}:{resolved_port}" if (resolved_port is not None and resolved_port > 0) else target
+
         return CBOMAsset(
             asset_id=asset_id,
             target=target,
-            port=port,
+            port=resolved_port,
             protocol=protocol or "tls",
             tls_version=tls_ver,
             cipher_suite=cipher,
             key_algorithm=key_alg,
             key_bits=key_bits,
             signature_algorithm=sig_alg,
+            key_exchange_group=kex_group,
+            pqc_ready=pqc_ready,
+            quantum_risk_level=quantum_risk_level,
             pqc_readiness=pqc_readiness,
             posture_flags=flags,
+            remediation_hints=hints,
+        )
+
+    def from_tls_audit(self, tls_audit: Any) -> CBOMAsset:
+        """Atajo directo para convertir un TLSAuditResult en un CBOMAsset."""
+        data = _normalize_crypto_payload(tls_audit)
+        target = str(data.get("host") or data.get("target") or "unknown")
+        port = _parse_int_safe(data.get("port"))
+        return self.inspect_crypto_observation(
+            target=target,
+            observed_crypto=data,
+            port=port,
+            protocol="tls",
         )
 
 
@@ -335,9 +434,9 @@ def enrich_service_finding(
     banner: str,
     repository: Optional[OfflineCPERepository] = None,
     crypto_analyzer: Optional[CBOMAnalyzer] = None,
-    observed_crypto: Optional[Dict[str, Any]] = None,
+    observed_crypto: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Correlaciona un banner con CPE/CVEs y construye un CBOMAsset si hay telemetría."""
+    """Correlaciona un banner con CPE/CVEs y construye un CBOMAsset si hay telemetría TLS/PQC."""
     cpe_matches: List[CPEMatch] = repository.correlate_banner(banner) if repository else []
     cves: List[str] = []
     for match in cpe_matches:
@@ -358,4 +457,7 @@ def enrich_service_finding(
         "cpe_matches": cpe_matches,
         "cves": cves,
         "cbom_asset": cbom_asset,
+        "pqc_ready": cbom_asset.pqc_ready if cbom_asset else False,
+        "quantum_risk_level": cbom_asset.quantum_risk_level if cbom_asset else "UNKNOWN",
+        "remediation_hints": cbom_asset.remediation_hints if cbom_asset else [],
     }
