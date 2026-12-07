@@ -1,269 +1,287 @@
 """
-Reconocimiento OSINT 100% pasivo para ATOMUM previo al escaneo activo:
-- Resolución pasiva de registros DNS (A, AAAA, MX, NS, TXT/SPF/DMARC, CAA) vía DNS-over-HTTPS.
-- Análisis de endurecimiento SPF (-all vs ~all / redirect=) y política DMARC.
-- Consulta pasiva a Certificate Transparency (crt.sh con fallback a CertSpotter).
+Auditoría pasiva/no intrusiva de higiene web para ATOMUM:
+- Cabeceras de seguridad HTTP (HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy).
+- Verificación de redirección HTTP (80) -> HTTPS (443) y fuga de versiones en cabeceras.
+- Consulta estándar de /.well-known/security.txt (RFC 9116) y /robots.txt.
 """
 
 from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-import json
-import re
-import socket
-from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib import parse as url_parse
+import ssl
+from typing import Any, Dict, List, Optional, Tuple
+from urllib import error as url_error
 from urllib import request as url_request
 
 
-_DOMAIN_RE = re.compile(r"^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$")
-
-
-def _extract_root_domain(target: str) -> Optional[str]:
-    """Devuelve el nombre de dominio si el objetivo no es una IP literal."""
-    cleaned = (target or "").strip().lower()
-    if not cleaned:
-        return None
-    try:
-        socket.inet_aton(cleaned)
-        return None
-    except OSError:
-        pass
-    try:
-        socket.inet_pton(socket.AF_INET6, cleaned)
-        return None
-    except OSError:
-        pass
-
-    cleaned = cleaned.split("/")[0].split(":")[0].rstrip(".")
-    return cleaned if _DOMAIN_RE.match(cleaned) else None
+SECURITY_HEADERS_CHECKLIST: List[Tuple[str, str, str]] = [
+    (
+        "strict-transport-security",
+        "HSTS (Strict-Transport-Security)",
+        "Fuerza conexiones HTTPS y mitiga ataques de downgrade / SSL stripping.",
+    ),
+    (
+        "content-security-policy",
+        "CSP (Content-Security-Policy)",
+        "Restringe orígenes de scripts/recursos y reduce superficie ante XSS e inyección.",
+    ),
+    (
+        "x-frame-options",
+        "X-Frame-Options",
+        "Ayuda a prevenir ataques de clickjacking en contextos embebidos.",
+    ),
+    (
+        "x-content-type-options",
+        "X-Content-Type-Options",
+        "Previene MIME-sniffing forzando respetar el Content-Type declarado.",
+    ),
+    (
+        "referrer-policy",
+        "Referrer-Policy",
+        "Controla la fuga de URLs o parámetros sensibles en la cabecera Referer.",
+    ),
+]
 
 
 @dataclass
-class OSINTReconResult:
+class WebHygieneFinding:
     target: str
-    domain: Optional[str] = None
-    ipv4_addresses: List[str] = field(default_factory=list)
-    ipv6_addresses: List[str] = field(default_factory=list)
-    dns_records: Dict[str, List[str]] = field(default_factory=dict)
-    subdomains: List[str] = field(default_factory=list)
-    recent_issuers: List[str] = field(default_factory=list)
-    osint_notes: List[str] = field(default_factory=list)
-    ct_error: Optional[str] = None
-    errors: List[str] = field(default_factory=list)
+    scheme: str
+    port: int
+    status_code: Optional[int] = None
+    final_url: Optional[str] = None
+    redirects_to_https: bool = False
+    server_header: Optional[str] = None
+    powered_by_header: Optional[str] = None
+    present_headers: Dict[str, str] = field(default_factory=dict)
+    missing_headers: List[str] = field(default_factory=list)
+    security_txt_found: bool = False
+    security_txt_preview: List[str] = field(default_factory=list)
+    robots_txt_found: bool = False
+    robots_disallow_sample: List[str] = field(default_factory=list)
+    risk_notes: List[str] = field(default_factory=list)
+    error: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "target": self.target,
-            "domain": self.domain,
-            "ipv4_addresses": self.ipv4_addresses,
-            "ipv6_addresses": self.ipv6_addresses,
-            "dns_records": self.dns_records,
-            "subdomains": self.subdomains,
-            "recent_issuers": self.recent_issuers,
-            "osint_notes": self.osint_notes,
-            "ct_error": self.ct_error,
-            "errors": self.errors,
+            "scheme": self.scheme,
+            "port": self.port,
+            "status_code": self.status_code,
+            "final_url": self.final_url,
+            "redirects_to_https": self.redirects_to_https,
+            "server_header": self.server_header,
+            "powered_by_header": self.powered_by_header,
+            "present_headers": self.present_headers,
+            "missing_headers": self.missing_headers,
+            "security_txt_found": self.security_txt_found,
+            "security_txt_preview": self.security_txt_preview,
+            "robots_txt_found": self.robots_txt_found,
+            "robots_disallow_sample": self.robots_disallow_sample,
+            "risk_notes": self.risk_notes,
+            "error": self.error,
         }
 
 
-def _query_dns_over_https_sync(domain: str, record_type: str, timeout: float = 4.0) -> List[str]:
-    """Consulta pasiva de registros DNS usando Cloudflare DNS-over-HTTPS (sin librerías extra)."""
-    q_name = url_parse.quote(domain)
-    q_type = url_parse.quote(record_type)
-    url = f"https://cloudflare-dns.com/dns-query?name={q_name}&type={q_type}"
+class _NoRedirectHandler(url_request.HTTPRedirectHandler):
+    """Permite inspeccionar respuestas 301/302 sin seguir redirecciones automáticamente."""
 
-    req = url_request.Request(
-        url=url,
-        headers={
-            "Accept": "application/dns-json",
-            "User-Agent": "ATOMUM-OSINT/5.3",
-        },
-    )
-    try:
-        with url_request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
-        answers = payload.get("Answer") or []
-        values: List[str] = []
-        for ans in answers:
-            data = str(ans.get("data") or "").strip().strip('"')
-            if data and data not in values:
-                values.append(data)
-        return values
-    except Exception:
-        return []
-
-
-def _query_certspotter_fallback_sync(domain: str, timeout: float = 5.0) -> Tuple[List[str], List[str]]:
-    """Fallback pasivo rápido vía CertSpotter cuando crt.sh sufre timeout."""
-    encoded = url_parse.quote(domain)
-    url = f"https://api.certspotter.com/v1/issuances?domain={encoded}&include_subdomains=true&expand=dns_names&expand=issuer"
-    req = url_request.Request(
-        url=url,
-        headers={
-            "User-Agent": "ATOMUM-OSINT/5.3",
-            "Accept": "application/json",
-        },
-    )
-    subdomains: Set[str] = set()
-    issuers: Set[str] = set()
-
-    try:
-        with url_request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(262144).decode("utf-8", errors="replace")
-        entries = json.loads(raw) if raw.strip().startswith("[") else []
-        for entry in entries[:60]:
-            for dns_name in entry.get("dns_names") or []:
-                candidate = str(dns_name).strip().lower().lstrip("*.")
-                if (candidate.endswith(f".{domain}") or candidate == domain) and _DOMAIN_RE.match(candidate):
-                    subdomains.add(candidate)
-            issuer_obj = entry.get("issuer") or {}
-            issuer_name = str(issuer_obj.get("name") or "").strip()
-            if issuer_name:
-                cn_match = re.search(r"CN=([^,]+)", issuer_name)
-                issuers.add((cn_match.group(1) if cn_match else issuer_name)[:80])
-    except Exception:
-        return [], []
-
-    return sorted(subdomains)[:50], sorted(issuers)[:10]
-
-
-def _query_crtsh_sync(
-    domain: str,
-    timeout: float = 6.0,
-    limit: int = 80,
-) -> Tuple[List[str], List[str], Optional[str]]:
-    """Consulta logs públicos de Certificate Transparency en crt.sh con fallback a CertSpotter."""
-    encoded = url_parse.quote(f"%.{domain}")
-    url = f"https://crt.sh/?q={encoded}&output=json"
-    req = url_request.Request(
-        url=url,
-        headers={
-            "User-Agent": "ATOMUM-OSINT/5.3",
-            "Accept": "application/json",
-        },
-    )
-    subdomains: Set[str] = set()
-    issuers: Set[str] = set()
-
-    try:
-        with url_request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(262144).decode("utf-8", errors="replace")
-        entries = json.loads(raw) if raw.strip().startswith("[") else []
-        for entry in entries[:limit]:
-            name_val = str(entry.get("name_value") or "")
-            for line in name_val.splitlines():
-                candidate = line.strip().lower().lstrip("*.")
-                if candidate.endswith(f".{domain}") or candidate == domain:
-                    if _DOMAIN_RE.match(candidate):
-                        subdomains.add(candidate)
-
-            issuer_name = str(entry.get("issuer_name") or "").strip()
-            if issuer_name:
-                cn_match = re.search(r"CN=([^,]+)", issuer_name)
-                issuers.add((cn_match.group(1) if cn_match else issuer_name)[:80])
-        return sorted(subdomains)[:50], sorted(issuers)[:10], None
-    except Exception as exc:
-        fb_subs, fb_issuers = _query_certspotter_fallback_sync(domain, timeout=min(timeout, 5.0))
-        if fb_subs or fb_issuers:
-            return fb_subs, fb_issuers, None
-        return [], [], f"crt.sh no disponible o timeout ({exc})"
-
-
-def _resolve_effective_spf(domain: str, txt_records: List[str], timeout: float = 3.0) -> Optional[str]:
-    """Encuentra el registro SPF efectivo, siguiendo redirect= si existe."""
-    spf_entries = [t for t in txt_records if "v=spf1" in t.lower()]
-    if not spf_entries:
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
-    primary = spf_entries[0]
-    redirect_match = re.search(r"\bredirect=([^\s]+)", primary, flags=re.IGNORECASE)
-    if redirect_match:
-        target_spf_domain = redirect_match.group(1).strip().rstrip(".")
-        redirected_txts = _query_dns_over_https_sync(target_spf_domain, "TXT", timeout=timeout)
-        for r_txt in redirected_txts:
-            if "v=spf1" in r_txt.lower():
-                return r_txt
-    return primary
 
 
-def _collect_osint_sync(target: str, timeout: float = 5.0) -> OSINTReconResult:
-    res = OSINTReconResult(target=target, domain=_extract_root_domain(target))
+def _build_ssl_context(verify_ssl: bool = False) -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    if not verify_ssl:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
 
-    # 1. Resolución local A / AAAA
+
+def _fetch_http_sync(
+    url: str,
+    timeout: float = 4.0,
+    follow_redirects: bool = True,
+    verify_ssl: bool = False,
+) -> Tuple[Optional[int], Dict[str, str], str, str]:
+    """Realiza una petición GET/HEAD segura y retorna (status, headers_lower, body_text, final_url)."""
+    handlers: List[Any] = []
+    ssl_ctx = _build_ssl_context(verify_ssl=verify_ssl)
+    handlers.append(url_request.HTTPSHandler(context=ssl_ctx))
+    if not follow_redirects:
+        handlers.append(_NoRedirectHandler())
+
+    opener = url_request.build_opener(*handlers)
+    req = url_request.Request(
+        url=url,
+        method="GET",
+        headers={
+            "User-Agent": "ATOMUM-WebHygiene/5.2 (+https://github.com/Proyecto-Laboratorios-Publicos/ATOMUM)",
+            "Accept": "text/html,text/plain,*/*;q=0.8",
+            "Connection": "close",
+        },
+    )
+
     try:
-        addr_info = socket.getaddrinfo(target, None)
-        v4: List[str] = []
-        v6: List[str] = []
-        for item in addr_info:
-            ip_str = item[4][0]
-            if ":" in ip_str:
-                if ip_str not in v6:
-                    v6.append(ip_str)
-            else:
-                if ip_str not in v4:
-                    v4.append(ip_str)
-        res.ipv4_addresses = v4
-        res.ipv6_addresses = v6
-    except Exception as exc:
-        res.errors.append(f"Error resolviendo dirección del objetivo: {exc}")
-
-    if not res.domain:
-        return res
-
-    # 2. Registros DNS públicos (MX, NS, TXT, CAA) vía DoH
-    for rtype in ("MX", "NS", "TXT", "CAA"):
-        records = _query_dns_over_https_sync(res.domain, rtype, timeout=min(timeout, 4.0))
-        if records:
-            res.dns_records[rtype] = records
-
-    txt_records = res.dns_records.get("TXT", [])
-    effective_spf = _resolve_effective_spf(res.domain, txt_records, timeout=min(timeout, 3.0))
-    dmarc_records = _query_dns_over_https_sync(f"_dmarc.{res.domain}", "TXT", timeout=min(timeout, 3.0))
-    dmarc_txts = [d for d in dmarc_records if "v=dmarc1" in d.lower()]
-    if dmarc_txts:
-        res.dns_records["DMARC"] = dmarc_txts
-
-    if not effective_spf:
-        res.osint_notes.append("Dominio sin registro SPF explícito en TXT")
-    elif "~all" in effective_spf.lower() or "?all" in effective_spf.lower():
-        res.osint_notes.append("Política SPF permisiva (~all / ?all) en lugar de rechazo estricto (-all)")
-
-    if not dmarc_txts:
-        res.osint_notes.append("Dominio sin política DMARC detectada en _dmarc")
-    elif any("p=none" in d.lower() for d in dmarc_txts):
-        res.osint_notes.append("Política DMARC en modo solo monitoreo (p=none) sin bloqueo activo")
-
-    if "CAA" not in res.dns_records:
-        res.osint_notes.append("Sin registros CAA para restringir autoridades certificadoras (CAs)")
-
-    return res
+        with opener.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None) or resp.getcode()
+            final_url = resp.geturl() or url
+            raw_headers = dict(resp.headers.items()) if resp.headers else {}
+            headers_lower = {k.lower(): v for k, v in raw_headers.items()}
+            body_bytes = resp.read(16384)
+            body_text = body_bytes.decode("utf-8", errors="replace")
+            return status, headers_lower, body_text, final_url
+    except url_error.HTTPError as http_err:
+        status = http_err.code
+        raw_headers = dict(http_err.headers.items()) if http_err.headers else {}
+        headers_lower = {k.lower(): v for k, v in raw_headers.items()}
+        try:
+            body_text = http_err.read(8192).decode("utf-8", errors="replace")
+        except Exception:
+            body_text = ""
+        final_url = http_err.geturl() or url
+        return status, headers_lower, body_text, final_url
+    except Exception:
+        return None, {}, "", url
 
 
-class PassiveOSINTRecon:
-    """Orquestador asíncrono de reconocimiento pasivo DNS + Certificate Transparency."""
+def _audit_endpoint_sync(
+    host: str,
+    port: int,
+    use_https: bool,
+    timeout: float = 4.0,
+    check_governance_files: bool = True,
+) -> WebHygieneFinding:
+    scheme = "https" if use_https else "http"
+    default_port = 443 if use_https else 80
+    base_url = f"{scheme}://{host}" if port == default_port else f"{scheme}://{host}:{port}"
 
-    def __init__(self, timeout: float = 5.0, include_ct: bool = True) -> None:
-        self.timeout = max(1.5, timeout)
-        self.include_ct = include_ct
+    finding = WebHygieneFinding(target=host, scheme=scheme, port=port)
 
-    async def collect(self, target: str) -> OSINTReconResult:
-        loop = asyncio.get_running_loop()
-        base = await loop.run_in_executor(
-            None,
-            _collect_osint_sync,
-            target,
-            self.timeout,
+    # 1. Petición sin seguir redirección para detectar 301/302 hacia HTTPS en HTTP
+    status_raw, headers_raw, _body_raw, _ = _fetch_http_sync(
+        url=base_url,
+        timeout=timeout,
+        follow_redirects=False,
+    )
+    if status_raw is None and not headers_raw:
+        finding.error = f"Sin respuesta HTTP/HTTPS en {base_url}"
+        return finding
+
+    location_hdr = headers_raw.get("location", "")
+    if not use_https and status_raw in {301, 302, 307, 308} and location_hdr.lower().startswith("https://"):
+        finding.redirects_to_https = True
+
+    # 2. Petición siguiendo redirección para auditar cabeceras efectivas
+    status_eff, headers_eff, _body_eff, final_url = _fetch_http_sync(
+        url=base_url,
+        timeout=timeout,
+        follow_redirects=True,
+    )
+    headers_map = headers_eff or headers_raw
+    finding.status_code = status_eff if status_eff is not None else status_raw
+    finding.final_url = final_url
+
+    finding.server_header = headers_map.get("server")
+    finding.powered_by_header = headers_map.get("x-powered-by")
+
+    if finding.server_header:
+        finding.risk_notes.append(f"Cabecera Server expuesta: {finding.server_header}")
+    if finding.powered_by_header:
+        finding.risk_notes.append(f"Cabecera X-Powered-By expuesta: {finding.powered_by_header}")
+
+    if not use_https and not finding.redirects_to_https and not str(final_url).startswith("https://"):
+        finding.risk_notes.append("Puerto HTTP sin redirección estricta hacia HTTPS")
+
+    # 3. Evaluación de cabeceras de seguridad
+    for header_key, label, _desc in SECURITY_HEADERS_CHECKLIST:
+        if header_key in headers_map:
+            finding.present_headers[label] = headers_map[header_key]
+        else:
+            if header_key == "strict-transport-security" and not use_https and not finding.redirects_to_https:
+                continue
+            finding.missing_headers.append(label)
+
+    if finding.missing_headers:
+        finding.risk_notes.append(
+            f"Cabeceras de seguridad ausentes: {', '.join(finding.missing_headers)}"
         )
-        if self.include_ct and base.domain:
-            subs, issuers, ct_err = await loop.run_in_executor(
-                None,
-                _query_crtsh_sync,
-                base.domain,
-                max(self.timeout, 6.0),
-                80,
+
+    # 4. Archivos públicos de gobernanza (/security.txt y /robots.txt)
+    if check_governance_files:
+        sec_url = f"{base_url}/.well-known/security.txt"
+        sec_status, _sec_hdrs, sec_body, _ = _fetch_http_sync(
+            url=sec_url,
+            timeout=min(timeout, 3.0),
+            follow_redirects=True,
+        )
+        if sec_status == 200 and sec_body.strip():
+            finding.security_txt_found = True
+            finding.security_txt_preview = [
+                ln.strip()
+                for ln in sec_body.splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ][:6]
+
+        robots_url = f"{base_url}/robots.txt"
+        rob_status, _rob_hdrs, rob_body, _ = _fetch_http_sync(
+            url=robots_url,
+            timeout=min(timeout, 3.0),
+            follow_redirects=True,
+        )
+        if rob_status == 200 and rob_body.strip():
+            finding.robots_txt_found = True
+            disallow_lines = [
+                ln.strip()
+                for ln in rob_body.splitlines()
+                if ln.strip().lower().startswith("disallow:")
+            ]
+            finding.robots_disallow_sample = disallow_lines[:8]
+
+    return finding
+
+
+class WebHygieneAuditor:
+    """Ejecutor asíncrono no intrusivo para higiene HTTP/HTTPS en puertos web detectados."""
+
+    def __init__(self, timeout: float = 4.0) -> None:
+        self.timeout = max(1.0, timeout)
+
+    async def audit_ports(
+        self,
+        host: str,
+        open_ports: List[int],
+        tls_ports_detected: Optional[List[int]] = None,
+    ) -> List[WebHygieneFinding]:
+        tls_set = set(tls_ports_detected or [])
+        web_candidates = [
+            p for p in sorted(set(open_ports))
+            if p in {80, 81, 85, 443, 3000, 3001, 5000, 8000, 8008, 8080, 8081, 8443, 8888, 9000, 9090, 9443}
+            or p in tls_set
+        ]
+        if not web_candidates:
+            return []
+
+        loop = asyncio.get_running_loop()
+        tasks = []
+        for idx, port in enumerate(web_candidates):
+            use_https = (port in {443, 8443, 9443}) or (port in tls_set)
+            tasks.append(
+                loop.run_in_executor(
+                    None,
+                    _audit_endpoint_sync,
+                    host,
+                    port,
+                    use_https,
+                    self.timeout,
+                    idx == 0,
+                )
             )
-            base.subdomains = subs
-            base.recent_issuers = issuers
-            base.ct_error = ct_err
-        return base
+
+        raw_findings = await asyncio.gather(*tasks, return_exceptions=True)
+        results: List[WebHygieneFinding] = []
+        for item in raw_findings:
+            if isinstance(item, WebHygieneFinding) and item.error is None:
+                results.append(item)
+        return results
