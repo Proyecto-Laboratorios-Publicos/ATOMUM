@@ -1,7 +1,8 @@
 """
 Reconocimiento OSINT 100% pasivo para ATOMUM previo al escaneo activo:
-- Resolución pasiva de registros DNS (A, AAAA, MX, NS, TXT/SPF/DMARC, CAA) vía socket/dnspython o DoH fallback.
-- Consulta pasiva a Certificate Transparency (crt.sh) para subdominios y certificados emitidos.
+- Resolución pasiva de registros DNS (A, AAAA, MX, NS, TXT/SPF/DMARC, CAA) vía DNS-over-HTTPS.
+- Análisis de endurecimiento SPF (-all vs ~all / redirect=) y política DMARC.
+- Consulta pasiva a Certificate Transparency (crt.sh con fallback a CertSpotter).
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from dataclasses import dataclass, field
 import json
 import re
 import socket
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib import parse as url_parse
 from urllib import request as url_request
 
@@ -35,7 +36,7 @@ def _extract_root_domain(target: str) -> Optional[str]:
     except OSError:
         pass
 
-    cleaned = cleaned.split("/")[0].split(":")[0]
+    cleaned = cleaned.split("/")[0].split(":")[0].rstrip(".")
     return cleaned if _DOMAIN_RE.match(cleaned) else None
 
 
@@ -49,6 +50,7 @@ class OSINTReconResult:
     subdomains: List[str] = field(default_factory=list)
     recent_issuers: List[str] = field(default_factory=list)
     osint_notes: List[str] = field(default_factory=list)
+    ct_error: Optional[str] = None
     errors: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -61,12 +63,13 @@ class OSINTReconResult:
             "subdomains": self.subdomains,
             "recent_issuers": self.recent_issuers,
             "osint_notes": self.osint_notes,
+            "ct_error": self.ct_error,
             "errors": self.errors,
         }
 
 
 def _query_dns_over_https_sync(domain: str, record_type: str, timeout: float = 4.0) -> List[str]:
-    """Consulta pasiva de registros DNS usando Cloudflare/Google JSON DNS-over-HTTPS (sin librerías extra)."""
+    """Consulta pasiva de registros DNS usando Cloudflare DNS-over-HTTPS (sin librerías extra)."""
     q_name = url_parse.quote(domain)
     q_type = url_parse.quote(record_type)
     url = f"https://cloudflare-dns.com/dns-query?name={q_name}&type={q_type}"
@@ -75,7 +78,7 @@ def _query_dns_over_https_sync(domain: str, record_type: str, timeout: float = 4
         url=url,
         headers={
             "Accept": "application/dns-json",
-            "User-Agent": "ATOMUM-OSINT/5.2",
+            "User-Agent": "ATOMUM-OSINT/5.3",
         },
     )
     try:
@@ -92,14 +95,52 @@ def _query_dns_over_https_sync(domain: str, record_type: str, timeout: float = 4
         return []
 
 
-def _query_crtsh_sync(domain: str, timeout: float = 6.0, limit: int = 80) -> tuple[List[str], List[str]]:
-    """Consulta logs públicos de Certificate Transparency en crt.sh de forma pasiva."""
+def _query_certspotter_fallback_sync(domain: str, timeout: float = 5.0) -> Tuple[List[str], List[str]]:
+    """Fallback pasivo rápido vía CertSpotter cuando crt.sh sufre timeout."""
+    encoded = url_parse.quote(domain)
+    url = f"https://api.certspotter.com/v1/issuances?domain={encoded}&include_subdomains=true&expand=dns_names&expand=issuer"
+    req = url_request.Request(
+        url=url,
+        headers={
+            "User-Agent": "ATOMUM-OSINT/5.3",
+            "Accept": "application/json",
+        },
+    )
+    subdomains: Set[str] = set()
+    issuers: Set[str] = set()
+
+    try:
+        with url_request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(262144).decode("utf-8", errors="replace")
+        entries = json.loads(raw) if raw.strip().startswith("[") else []
+        for entry in entries[:60]:
+            for dns_name in entry.get("dns_names") or []:
+                candidate = str(dns_name).strip().lower().lstrip("*.")
+                if (candidate.endswith(f".{domain}") or candidate == domain) and _DOMAIN_RE.match(candidate):
+                    subdomains.add(candidate)
+            issuer_obj = entry.get("issuer") or {}
+            issuer_name = str(issuer_obj.get("name") or "").strip()
+            if issuer_name:
+                cn_match = re.search(r"CN=([^,]+)", issuer_name)
+                issuers.add((cn_match.group(1) if cn_match else issuer_name)[:80])
+    except Exception:
+        return [], []
+
+    return sorted(subdomains)[:50], sorted(issuers)[:10]
+
+
+def _query_crtsh_sync(
+    domain: str,
+    timeout: float = 6.0,
+    limit: int = 80,
+) -> Tuple[List[str], List[str], Optional[str]]:
+    """Consulta logs públicos de Certificate Transparency en crt.sh con fallback a CertSpotter."""
     encoded = url_parse.quote(f"%.{domain}")
     url = f"https://crt.sh/?q={encoded}&output=json"
     req = url_request.Request(
         url=url,
         headers={
-            "User-Agent": "ATOMUM-OSINT/5.2",
+            "User-Agent": "ATOMUM-OSINT/5.3",
             "Accept": "application/json",
         },
     )
@@ -122,13 +163,31 @@ def _query_crtsh_sync(domain: str, timeout: float = 6.0, limit: int = 80) -> tup
             if issuer_name:
                 cn_match = re.search(r"CN=([^,]+)", issuer_name)
                 issuers.add((cn_match.group(1) if cn_match else issuer_name)[:80])
+        return sorted(subdomains)[:50], sorted(issuers)[:10], None
     except Exception as exc:
-        return [], [f"crt.sh no disponible o timeout: {exc}"]
+        fb_subs, fb_issuers = _query_certspotter_fallback_sync(domain, timeout=min(timeout, 5.0))
+        if fb_subs or fb_issuers:
+            return fb_subs, fb_issuers, None
+        return [], [], f"crt.sh no disponible o timeout ({exc})"
 
-    return sorted(subdomains)[:50], sorted(issuers)[:10]
+
+def _resolve_effective_spf(domain: str, txt_records: List[str], timeout: float = 3.0) -> Optional[str]:
+    """Encuentra el registro SPF efectivo, siguiendo redirect= si existe."""
+    spf_entries = [t for t in txt_records if "v=spf1" in t.lower()]
+    if not spf_entries:
+        return None
+    primary = spf_entries[0]
+    redirect_match = re.search(r"\bredirect=([^\s]+)", primary, flags=re.IGNORECASE)
+    if redirect_match:
+        target_spf_domain = redirect_match.group(1).strip().rstrip(".")
+        redirected_txts = _query_dns_over_https_sync(target_spf_domain, "TXT", timeout=timeout)
+        for r_txt in redirected_txts:
+            if "v=spf1" in r_txt.lower():
+                return r_txt
+    return primary
 
 
-def _collect_osint_sync(target: str, timeout: float = 5.0, include_ct: bool = True) -> OSINTReconResult:
+def _collect_osint_sync(target: str, timeout: float = 5.0) -> OSINTReconResult:
     res = OSINTReconResult(target=target, domain=_extract_root_domain(target))
 
     # 1. Resolución local A / AAAA
@@ -159,24 +218,24 @@ def _collect_osint_sync(target: str, timeout: float = 5.0, include_ct: bool = Tr
             res.dns_records[rtype] = records
 
     txt_records = res.dns_records.get("TXT", [])
-    has_spf = any("v=spf1" in t.lower() for t in txt_records)
-    has_dmarc = bool(_query_dns_over_https_sync(f"_dmarc.{res.domain}", "TXT", timeout=min(timeout, 3.0)))
+    effective_spf = _resolve_effective_spf(res.domain, txt_records, timeout=min(timeout, 3.0))
+    dmarc_records = _query_dns_over_https_sync(f"_dmarc.{res.domain}", "TXT", timeout=min(timeout, 3.0))
+    dmarc_txts = [d for d in dmarc_records if "v=dmarc1" in d.lower()]
+    if dmarc_txts:
+        res.dns_records["DMARC"] = dmarc_txts
 
-    if not has_spf:
+    if not effective_spf:
         res.osint_notes.append("Dominio sin registro SPF explícito en TXT")
-    if not has_dmarc:
+    elif "~all" in effective_spf.lower() or "?all" in effective_spf.lower():
+        res.osint_notes.append("Política SPF permisiva (~all / ?all) en lugar de rechazo estricto (-all)")
+
+    if not dmarc_txts:
         res.osint_notes.append("Dominio sin política DMARC detectada en _dmarc")
+    elif any("p=none" in d.lower() for d in dmarc_txts):
+        res.osint_notes.append("Política DMARC en modo solo monitoreo (p=none) sin bloqueo activo")
+
     if "CAA" not in res.dns_records:
         res.osint_notes.append("Sin registros CAA para restringir autoridades certificadoras (CAs)")
-
-    # 3. Certificate Transparency (crt.sh)
-    if include_ct:
-        subs, ct_errors = _query_crtsh_sync(res.domain, timeout=max(timeout, 6.0))
-        res.subdomains = subs
-        res.recent_issuers = ct_errors if False else []
-        # Si _query_crtsh_sync devolvió (subs, issuers)
-        if subs and not ct_errors:
-            res.recent_issuers = []
 
     return res
 
@@ -190,16 +249,14 @@ class PassiveOSINTRecon:
 
     async def collect(self, target: str) -> OSINTReconResult:
         loop = asyncio.get_running_loop()
-        # Ejecutamos DoH y crt.sh con aislamiento limpio
         base = await loop.run_in_executor(
             None,
             _collect_osint_sync,
             target,
             self.timeout,
-            False,
         )
         if self.include_ct and base.domain:
-            subs, issuers = await loop.run_in_executor(
+            subs, issuers, ct_err = await loop.run_in_executor(
                 None,
                 _query_crtsh_sync,
                 base.domain,
@@ -208,4 +265,5 @@ class PassiveOSINTRecon:
             )
             base.subdomains = subs
             base.recent_issuers = issuers
+            base.ct_error = ct_err
         return base
