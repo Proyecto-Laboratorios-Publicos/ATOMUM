@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import asdict
 from pathlib import Path
-import ssl
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.governance import (
@@ -18,6 +18,7 @@ from security.cve_cbom import (
     OfflineCPERepository,
     enrich_service_finding,
 )
+from .tls_auditor import TLSAuditor
 
 PortResult = Tuple[str, int, bool, Optional[str]]
 BannerResult = Tuple[str, int, bool, Optional[str], str, str, str]
@@ -33,6 +34,10 @@ COMMON_SERVICE_MAP = {
     143: "IMAP",
     443: "HTTPS",
     445: "SMB",
+    465: "SMTPS",
+    636: "LDAPS",
+    993: "IMAPS",
+    995: "POP3S",
     1433: "MSSQL",
     3306: "MySQL",
     3389: "RDP",
@@ -41,10 +46,11 @@ COMMON_SERVICE_MAP = {
     8000: "HTTP-Alt",
     8080: "HTTP-Proxy",
     8443: "HTTPS-Alt",
+    9443: "HTTPS-Alt2",
     27017: "MongoDB",
 }
 
-TLS_PORTS = {443, 8443}
+TLS_PORTS = {443, 465, 636, 993, 995, 3389, 5432, 6379, 8443, 9443}
 
 
 def _find_cpe_database() -> Optional[Path]:
@@ -125,7 +131,7 @@ def _check_known_vulnerabilities(port: int, banner: Optional[str]) -> str:
 
 
 class PortScanner:
-    """Escáner TCP asíncrono v5.0 con gobernanza de alcance, banner grabbing y correlación CPE/CBOM."""
+    """Escáner TCP asíncrono v5.1 con gobernanza de alcance, auditoría TLS/PQC y correlación CPE/CBOM."""
 
     def __init__(
         self,
@@ -153,8 +159,10 @@ class PortScanner:
             emergency_stop or (governance.emergency_stop if governance is not None else None)
         )
         self._crypto_analyzer = CBOMAnalyzer()
+        self._tls_auditor = TLSAuditor(timeout=max(2.0, self.timeout))
         self._cpe_repo: Optional[OfflineCPERepository] = self._load_cpe_repo(cpe_db_path)
         self.last_cbom_assets: List[CBOMAsset] = []
+        self.last_tls_audits: List[Dict[str, Any]] = []
 
     def _load_cpe_repo(self, cpe_db_path: Optional[str | Path]) -> Optional[OfflineCPERepository]:
         target_path = Path(cpe_db_path) if cpe_db_path else _find_cpe_database()
@@ -188,35 +196,18 @@ class PortScanner:
                 raise ScopeViolation(reason)
 
     async def _probe_tls_metadata(self, host: str, port: int) -> Optional[Dict[str, Any]]:
-        """Obtiene versión TLS y cipher suite negociada en puertos TLS para inventario CBOM."""
+        """Ejecuta auditoría TLS completa (certificado, suites débiles y sonda PQC) en puertos candidatos."""
         if port not in TLS_PORTS:
             return None
-        writer: Optional[asyncio.StreamWriter] = None
         try:
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            _, writer = await asyncio.wait_for(
-                asyncio.open_connection(host=host, port=port, ssl=ctx, server_hostname=host),
-                timeout=self.timeout,
-            )
-            ssl_obj = writer.get_extra_info("ssl_object")
-            if ssl_obj is None:
+            audit_result = await self._tls_auditor.audit_endpoint(host=host, port=port)
+            if not audit_result.tls_supported:
                 return None
-            cipher_info = ssl_obj.cipher()
-            return {
-                "tls_version": ssl_obj.version(),
-                "cipher_suite": cipher_info[0] if cipher_info else None,
-            }
+            audit_dict = asdict(audit_result)
+            self.last_tls_audits.append(audit_dict)
+            return audit_dict
         except Exception:
             return None
-        finally:
-            if writer is not None:
-                writer.close()
-                try:
-                    await writer.wait_closed()
-                except Exception:
-                    pass
 
     async def _grab_banner(
         self,
@@ -285,27 +276,31 @@ class PortScanner:
             if isinstance(cbom_asset, CBOMAsset):
                 self.last_cbom_assets.append(cbom_asset)
 
-            if not banner or self._cpe_repo is None:
-                return base_vulns
-
-            cves: List[str] = enriched.get("cves") or []
-            matches = enriched.get("cpe_matches") or []
-
             parts: List[str] = []
             if "Sin CVE crítico directo" not in base_vulns:
                 parts.append(base_vulns)
 
-            if cves:
-                new_cves = [c for c in cves if c not in base_vulns]
-                if new_cves:
-                    parts.append(f"CVEs (CPE): {', '.join(new_cves[:8])}")
-            elif matches:
-                top_match = matches[0]
-                if top_match.cpe_uri and top_match.cpe_uri not in base_vulns:
-                    parts.append(f"CPE: {top_match.cpe_uri}")
+            # Correlación CPE/CVE (solo si hay banner y repositorio cargado)
+            if banner and self._cpe_repo is not None:
+                cves: List[str] = enriched.get("cves") or []
+                matches = enriched.get("cpe_matches") or []
 
-            if isinstance(cbom_asset, CBOMAsset) and cbom_asset.posture_flags:
-                parts.append(f"CBOM: {', '.join(cbom_asset.posture_flags)}")
+                if cves:
+                    new_cves = [c for c in cves if c not in base_vulns]
+                    if new_cves:
+                        parts.append(f"CVEs (CPE): {', '.join(new_cves[:8])}")
+                elif matches:
+                    top_match = matches[0]
+                    if top_match.cpe_uri and top_match.cpe_uri not in base_vulns:
+                        parts.append(f"CPE: {top_match.cpe_uri}")
+
+            # Hallazgos criptográficos y postura Post-Cuántica (independiente del banner)
+            if isinstance(cbom_asset, CBOMAsset):
+                pqc_tag = f"PQC:{'OK' if cbom_asset.pqc_ready else cbom_asset.quantum_risk_level}"
+                if cbom_asset.posture_flags:
+                    parts.append(f"CBOM [{pqc_tag}]: {', '.join(cbom_asset.posture_flags)}")
+                else:
+                    parts.append(f"CBOM [{pqc_tag}]")
 
             return " | ".join(parts) if parts else base_vulns
         except Exception:
@@ -364,5 +359,6 @@ class PortScanner:
             return
         self._check_governance(host=host, port=unique_ports[0] if len(unique_ports) == 1 else None)
         self.last_cbom_assets = []
+        self.last_tls_audits = []
         tasks = [asyncio.create_task(self._probe_port(host=host, port=p)) for p in unique_ports]
         await asyncio.gather(*tasks, return_exceptions=True)
