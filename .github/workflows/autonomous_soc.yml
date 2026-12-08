@@ -77,10 +77,17 @@ jobs:
           MAX_CYCLES: ${{ github.event.inputs.max_cycles || '5' }}
         run: |
           python -c "
-          import os
-          from autonomous_loop import run_autonomous_cycle
+          import importlib.util, os, sys
           max_c = int(os.getenv('MAX_CYCLES', '5'))
-          run_autonomous_cycle(tasks_file='tasks.json', sleep_seconds=0.5, max_cycles=max_c)
+          if os.path.isfile('autonomous_loop.py'):
+              spec = importlib.util.spec_from_file_location('atomum_root_loop', 'autonomous_loop.py')
+              mod = importlib.util.module_from_spec(spec)
+              sys.modules['atomum_root_loop'] = mod
+              spec.loader.exec_module(mod)
+              mod.run_autonomous_cycle(tasks_file='tasks.json', sleep_seconds=0.5, max_cycles=max_c)
+          else:
+              from autonomous_loop import run_autonomous_cycle
+              run_autonomous_cycle(tasks_file='tasks.json', sleep_seconds=0.5, max_cycles=max_c)
           "
 
       - name: Ejecutar Auto-Mejora Gobernada y Abrir PR (runner.py)
