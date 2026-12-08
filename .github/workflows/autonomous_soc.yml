@@ -75,6 +75,7 @@ jobs:
           UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
           ATOMUM_ENC_KEY: ${{ secrets.ATOMUM_ENC_KEY }}
           ATOMUM_EMERGENCY_STOP: ${{ vars.ATOMUM_EMERGENCY_STOP || 'false' }}
+          ATOMUM_ALLOWED_DOMAINS: ${{ vars.ATOMUM_ALLOWED_DOMAINS || 'localhost,127.0.0.1,github.com,Proyecto-Laboratorios-Publicos/ATOMUM' }}
           MAX_CYCLES: ${{ github.event.inputs.max_cycles || '5' }}
         run: |
           python -c "
@@ -115,6 +116,17 @@ jobs:
           print(json.dumps(res, indent=2, default=str))
           "
 
+      - name: Publicar artefacto forense de auditoría SOC
+        if: ${{ always() && (github.event.inputs.mode == 'autonomous_cycle' || github.event_name == 'schedule') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: soc-audit-report-${{ github.run_number }}
+          path: |
+            memory/last_soc_audit.json
+            memory/last_soc_audit_report.json
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Purgar registros expirados en PostgreSQL (Mantenimiento Capa Gratuita)
         if: always()
         env:
@@ -138,6 +150,7 @@ jobs:
           if ! git diff --quiet tasks.json; then
             git add tasks.json
             git commit -m "chore(soc): sincronizar estado de tasks.json desde autonomous_loop [skip ci]"
+            git pull --rebase --autostash origin main
             git push
           else
             echo "Sin cambios nuevos en tasks.json"
