@@ -1,10 +1,10 @@
-""" Motor Cognitivo Principal de ATOMUM (AtomumEngine).
-Orquesta la seguridad, las llamadas al modelo cognitivo de Gemini, la ejecución aislada, 
+"""Motor Cognitivo Principal de ATOMUM (AtomumEngine).
+
+Orquesta la seguridad, las llamadas al modelo cognitivo de Gemini, la ejecución aislada,
 la gobernanza de alcance/parada de emergencia y los sobres de evidencia auditable.
 """
 
 import asyncio
-import logging
 import multiprocessing
 import os
 import sys
@@ -38,22 +38,60 @@ except ImportError:
 
 log = get_logger("atomum.engine")
 
-def _isolated_execution_worker(source_code: str, conn) -> None:
+# Umbrales de severidad que disparan alerta
+ALERT_SEVERITIES = {"CRITICAL", "HIGH"}
+
+
+def _extract_secret_or_str(value: Any) -> Optional[str]:
+    """Extrae un string limpio desde un SecretStr o un valor primitivo."""
+    if value is None:
+        return None
+    raw = value.get_secret_value() if hasattr(value, "get_secret_value") else str(value)
+    cleaned = raw.strip()
+    return cleaned if cleaned else None
+
+
+def _resolve_gemini_api_key() -> Optional[str]:
+    """Obtiene la API Key de Gemini desde settings (minúsculas/mayúsculas) o variables de entorno."""
+    for attr_name in ("gemini_api_key", "GEMINI_API_KEY"):
+        key = _extract_secret_or_str(getattr(settings, attr_name, None))
+        if key:
+            return key
+
+    for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        env_key = _extract_secret_or_str(os.getenv(env_name))
+        if env_key:
+            return env_key
+
+    return None
+
+
+def _resolve_model_name(default: str = "gemini-2.5-flash") -> str:
+    """Obtiene el nombre del modelo configurado en settings con respaldo seguro."""
+    for attr_name in ("MODEL_NAME", "model_name"):
+        model_val = _extract_secret_or_str(getattr(settings, attr_name, None))
+        if model_val:
+            return model_val
+    return default
+
+
+def _isolated_execution_worker(source_code: str, conn: Any) -> None:
     """Función que se ejecuta en un proceso hijo aislado para evitar riesgos en el proceso principal."""
     try:
         # Validación estricta con AST antes de ejecutar
         validate_user_code(source_code)
-        # Diccionario local de ejecución controlado
+        # Diccionario local de ejecución controlado sin builtins peligrosos
         local_scope: Dict[str, Any] = {}
         exec(source_code, {"__builtins__": {}}, local_scope)
         conn.send((
             "SUCCESS",
             local_scope.get("result", "Ejecución completada sin retorno explícito"),
         ))
-    except Exception as e:
-        conn.send(("ERROR", str(e)))
+    except Exception as exc:
+        conn.send(("ERROR", str(exc)))
     finally:
         conn.close()
+
 
 class AtomumEngine:
     """Núcleo cognitivo y de ejecución segura de ATOMUM."""
@@ -64,23 +102,20 @@ class AtomumEngine:
         scope_policy: Optional[Any] = None,
         approval_callback: Optional[Callable[[Any], bool]] = None,
     ) -> None:
+        safe_concurrency = max(1, int(concurrency_limit))
         self.guardrails = Guardrails()
         self.is_active = True
-        self.api_key = (
-            settings.gemini_api_key.get_secret_value()
-            if getattr(settings, "gemini_api_key", None)
-            else None
-        )
-        
+        self.api_key = _resolve_gemini_api_key()
+
         # Blindaje del modelo activo
-        self.model_name = settings.MODEL_NAME
+        self.model_name = _resolve_model_name()
         self.http_client = AsyncHttpClient(
             max_connections=100,
-            max_concurrency=concurrency_limit,
+            max_concurrency=safe_concurrency,
             timeout=30.0,
             retry_attempts=3,
         )
-        self.semaphore = asyncio.Semaphore(concurrency_limit)
+        self.semaphore = asyncio.Semaphore(safe_concurrency)
         self.approval_callback = approval_callback
 
         if _HAS_GOVERNANCE:
@@ -91,45 +126,52 @@ class AtomumEngine:
 
         if self.api_key:
             try:
-                self.client = genai.Client(api_key=self.api_key)
+                self.client: Optional[genai.Client] = genai.Client(api_key=self.api_key)
                 log.info("Cliente oficial de Gemini inicializado con éxito.")
-            except Exception as e:
+            except Exception as exc:
                 self.client = None
-                log.error(f"No se pudo inicializar el cliente de Gemini: {e}")
+                log.error(f"No se pudo inicializar el cliente de Gemini: {exc}")
         else:
             self.client = None
             log.warning("No se encontró API Key de Gemini configurada en Settings (Modo Local).")
 
     def execute_code_safely(self, source_code: str, timeout: float = 5.0) -> Any:
         """Ejecuta código de manera aislada utilizando un proceso hijo con control de tiempo límite."""
+        if not isinstance(source_code, str) or not source_code.strip():
+            raise ValueError("El código fuente a ejecutar no puede estar vacío.")
+
         if self.governance and self.governance.emergency_stop.is_triggered:
-            raise RuntimeError(
-                f"Ejecución bloqueada por EmergencyStop: {self.governance.emergency_stop.status.get('reason')}"
-            )
+            reason = self.governance.emergency_stop.status.get("reason") or "Parada activa"
+            raise RuntimeError(f"Ejecución bloqueada por EmergencyStop: {reason}")
 
         parent_conn, child_conn = multiprocessing.Pipe()
         # Forzar método 'spawn' para compatibilidad total y aislamiento limpio
         ctx = multiprocessing.get_context("spawn")
-        p = ctx.Process(
+        process = ctx.Process(
             target=_isolated_execution_worker, args=(source_code, child_conn)
         )
-        p.start()
+        process.start()
 
-        # Esperar respuesta con timeout estricto para evitar bloqueos / DoS
-        if parent_conn.poll(timeout):
-            status, result = parent_conn.recv()
-            p.join()
+        try:
+            # Esperar respuesta con timeout estricto para evitar bloqueos / DoS
+            if parent_conn.poll(timeout):
+                status, result = parent_conn.recv()
+                process.join()
+                if self.governance:
+                    self.governance.emergency_stop.record_error(is_error=(status == "ERROR"))
+                if status == "ERROR":
+                    raise RuntimeError(f"Error en ejecución aislada: {result}")
+                return result
+
+            process.terminate()
+            process.join()
             if self.governance:
-                self.governance.emergency_stop.record_error(is_error=(status == "ERROR"))
-            if status == "ERROR":
-                raise RuntimeError(f"Error en ejecución aislada: {result}")
-            return result
-
-        p.terminate()
-        p.join()
-        if self.governance:
-            self.governance.emergency_stop.record_error(is_error=True)
-        raise TimeoutError("La ejecución excedió el tiempo límite permitido.")
+                self.governance.emergency_stop.record_error(is_error=True)
+            raise TimeoutError("La ejecución excedió el tiempo límite permitido.")
+        finally:
+            parent_conn.close()
+            if not child_conn.closed:
+                child_conn.close()
 
     async def process_instruction(self, instruction: str) -> str:
         """Procesa una directiva técnica aplicando guardarraíses, control de parada y modelo activo."""
@@ -149,40 +191,41 @@ class AtomumEngine:
             )
             if injection_hit:
                 return f"Ejecución detenida por señal de inyección/override: {injection_hit}"
-            
-        self.governance.emergency_stop.record_step()
-        if self.governance.emergency_stop.is_triggered:
-            reason = self.governance.emergency_stop.status.get("reason") or "Límite excedido"
-            return f"Ejecución detenida por EmergencyStop: {reason}"
+
+            self.governance.emergency_stop.record_step()
+            if self.governance.emergency_stop.is_triggered:
+                reason = self.governance.emergency_stop.status.get("reason") or "Límite excedido"
+                return f"Ejecución detenida por EmergencyStop: {reason}"
 
         if not self.guardrails.validate_action(cleaned_instruction):
             return "Ejecución denegada por los guardarraíses de seguridad."
 
         if self.client:
             try:
-                active_model = settings.MODEL_NAME
+                active_model = _resolve_model_name(self.model_name)
                 system_prompt = (
                     "Actúas como el núcleo cognitivo autónomo de ATOMUM. "
                     "Responde de forma directa, técnica y analítica."
                 )
-                
-                response = await self.client.aio.models.generate_content(
-                    model=active_model,
-                    contents=f"{system_prompt}\n\nDato de instrucción:\n{cleaned_instruction}",
-                    config=types.GenerateContentConfig(
-                        temperature=0.2,
-                        max_output_tokens=getattr(settings, "MAX_TOKENS", 1024),
+
+                async with self.semaphore:
+                    response = await self.client.aio.models.generate_content(
+                        model=active_model,
+                        contents=f"{system_prompt}\n\nDato de instrucción:\n{cleaned_instruction}",
+                        config=types.GenerateContentConfig(
+                            temperature=0.2,
+                            max_output_tokens=getattr(settings, "MAX_TOKENS", 1024),
+                        ),
                     )
-                )
-                
+
                 if self.governance:
                     self.governance.emergency_stop.record_error(is_error=False)
-                return response.text
-            except Exception as e:
+                return (response.text or "").strip()
+            except Exception as exc:
                 if self.governance:
                     self.governance.emergency_stop.record_error(is_error=True)
-                log.error(f"Fallo en la llamada al SDK de Gemini: {e}")
-                return f"Fallo en la llamada al SDK de Gemini: {e}"
+                log.error(f"Fallo en la llamada al SDK de Gemini: {exc}")
+                return f"Fallo en la llamada al SDK de Gemini: {exc}"
 
         return "Modo Autónomo Local: Falta configurar la API Key de Gemini."
 
@@ -213,9 +256,8 @@ class AtomumEngine:
                 "llm_triage": None,
             }
 
-        if raw_excerpt:
-            if self.governance:
-                self.governance.emergency_stop.inspect_text_for_injection(raw_excerpt)
+        if raw_excerpt and self.governance:
+            self.governance.emergency_stop.inspect_text_for_injection(raw_excerpt)
 
         evidence = ValidatedEvidence(
             source_tool=source_tool,
@@ -229,7 +271,11 @@ class AtomumEngine:
         triage: Optional[LLMTriage] = None
         if triage_summary:
             valid_priorities = {"info", "low", "medium", "high", "critical"}
-            norm_prio = risk_priority.lower() if risk_priority.lower() in valid_priorities else "info"
+            norm_prio = (
+                risk_priority.lower()
+                if isinstance(risk_priority, str) and risk_priority.lower() in valid_priorities
+                else "info"
+            )
             triage = LLMTriage(
                 model_name=self.model_name,
                 summary=triage_summary,
@@ -248,30 +294,38 @@ class AtomumEngine:
         """Cierra recursos asíncronos abiertos por el motor."""
         await self.http_client.close()
 
+    async def aclose(self) -> None:
+        """Alias asíncrono para cerrar recursos del motor."""
+        await self.close()
 
-# Umbrales de severidad que disparan alerta
-ALERT_SEVERITIES = {"CRITICAL", "HIGH"}
 
 def _flatten_findings(report: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Convierte la estructura anidada del JSON (p.ej. por archivo) en una lista plana."""
     flat: List[Dict[str, Any]] = []
-    for entry in report.get("results", []):
+    for entry in report.get("results") or []:
+        if not isinstance(entry, dict):
+            continue
         file_path = entry.get("file", "")
-        for issue in entry.get("issues", []):
+        for issue in entry.get("issues") or []:
+            if not isinstance(issue, dict):
+                continue
             issue_copy = issue.copy()
             issue_copy["file"] = file_path
             flat.append(issue_copy)
     return flat
 
+
 def process_security_report(report: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Analiza el JSON del escáner y devuelve una lista de hallazgos que superan los umbrales definidos (CRITICAL / HIGH). 
-    Además, envía los datos al motor cognitivo de Gemini utilizando siempre el modelo activo en settings.
+    """Analiza el JSON del escáner y devuelve hallazgos CRITICAL / HIGH.
+
+    Además, solicita recomendaciones de remediación al motor cognitivo de Gemini
+    utilizando siempre el modelo activo configurado.
     """
     flat_findings = _flatten_findings(report)
     alerts = [f for f in flat_findings if f.get("severity") in ALERT_SEVERITIES]
 
     # Integración opcional con Gemini (cognitivo)
-    gemini_key = settings.GEMINI_API_KEY
+    gemini_key = _resolve_gemini_api_key()
     if gemini_key and alerts:
         try:
             client = genai.Client(api_key=gemini_key)
@@ -279,27 +333,31 @@ def process_security_report(report: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "You are a security analyst. For each of the following findings, "
                 "provide a concise remediation recommendation (max 2 sentences).\n\n"
             )
-            for i, a in enumerate(alerts, 1):
-                prompt += (
-                    f"{i}. [{a['severity']}] {a['id']} in {a['file']}: {a['title']}\n"
-                )
-            
+            for idx, alert in enumerate(alerts, 1):
+                sev = alert.get("severity", "UNKNOWN")
+                finding_id = alert.get("id", "N/A")
+                file_name = alert.get("file", "unknown")
+                title = alert.get("title", "Sin título")
+                prompt += f"{idx}. [{sev}] {finding_id} in {file_name}: {title}\n"
+
             # Blindaje absoluto del modelo en el análisis de seguridad
-            active_security_model = settings.MODEL_NAME
-            
+            active_security_model = _resolve_model_name()
+
             response = client.models.generate_content(
                 model=active_security_model,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     temperature=0.2,
                     max_output_tokens=1024,
-                )
+                ),
             )
-            
-            recommendations = response.text.strip().splitlines()
+
+            recommendations = (response.text or "").strip().splitlines()
             for rec, alert in zip(recommendations, alerts):
-                alert["remediation"] = rec.partition(".")[2].strip() or rec.strip()
-        except Exception as e:
-            log.warning(f"Integración con Gemini falló: {e}")
-            
+                cleaned_rec = rec.partition(".")[2].strip() or rec.strip()
+                if cleaned_rec:
+                    alert["remediation"] = cleaned_rec
+        except Exception as exc:
+            log.warning(f"Integración con Gemini falló: {exc}")
+
     return alerts
