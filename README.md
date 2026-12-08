@@ -101,7 +101,7 @@ El sistema implementa un modelo de memoria híbrido y desacoplado para garantiza
 
 Para ejecutar el sistema localmente, en GitHub Actions o en Streamlit Cloud, configura las variables correspondientes:
 
-```markdown
+
 - **GEMINI_API_KEY:** Clave de API de Gemini para el motor cognitivo.
 
 - **GH_TOKEN:** Token de acceso personal con permisos para crear Pull Requests.
@@ -110,7 +110,6 @@ Para ejecutar el sistema localmente, en GitHub Actions o en Streamlit Cloud, con
 
 - **ATOMUM_ALLOWED_DOMAINS / ATOMUM_EMERGENCY_STOP:** Control de alcance de ScopeGuard y interruptor de parada de emergencia.
 
-```
 
 ## 📂 Estructura del Proyecto
 ```text
