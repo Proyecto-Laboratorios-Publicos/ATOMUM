@@ -12,7 +12,7 @@ from core.guardrails import enforce_policy
 __all__ = ["DataTools"]
 
 logger = logging.getLogger("atomum.skills.data")
-DEFAULT_MAX_JSON_BYTES = 5 * 1024 * 1024  # 5 MB
+DEFAULT_MAX_JSON_BYTES: int = 5 * 1024 * 1024  # 5 MB
 
 
 def _safe_finite_float(value: Any) -> Optional[float]:
@@ -27,7 +27,7 @@ def _safe_finite_float(value: Any) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
-        numeric = float(value)
+        numeric: float = float(value)
     except (OverflowError, TypeError, ValueError) as err:
         logger.debug("Fallo al convertir valor a float: %s", err)
         return None
@@ -42,6 +42,10 @@ class DataTools:
     con SafeASTVisitor (sin importaciones restringidas como ``os``).
     """
 
+    governance: Optional[GovernanceController]
+    actor_name: str
+    max_file_bytes: int
+
     def __init__(
         self,
         governance: Optional[GovernanceController] = None,
@@ -55,14 +59,14 @@ class DataTools:
             actor_name (str): Identificador del actor que invoca las operaciones.
             max_file_bytes (int): Límite máximo permitido en bytes para leer archivos JSON.
         """
-        self.governance: Optional[GovernanceController] = governance
-        self.actor_name: str = actor_name
+        self.governance = governance
+        self.actor_name = actor_name
         try:
-            parsed_limit = int(max_file_bytes)
+            parsed_limit: int = int(max_file_bytes)
         except (OverflowError, TypeError, ValueError) as err:
             logger.warning("Límite de tamaño inválido, usando por defecto: %s", err)
             parsed_limit = DEFAULT_MAX_JSON_BYTES
-        self.max_file_bytes: int = (
+        self.max_file_bytes = (
             parsed_limit if parsed_limit > 0 else DEFAULT_MAX_JSON_BYTES
         )
         print("📊 [Skills: Data] Herramientas de procesamiento de datos inicializadas.")
@@ -82,13 +86,13 @@ class DataTools:
         path: Path = Path(file_path)
 
         if not path.is_file():
-            msg = f"❌ [Skills: Data Error] El archivo '{file_path}' no existe."
+            msg: str = f"❌ [Skills: Data Error] El archivo '{file_path}' no existe."
             print(msg)
             logger.warning(msg)
             return None
 
         try:
-            file_size = path.stat().st_size
+            file_size: int = path.stat().st_size
             if file_size > self.max_file_bytes:
                 msg = (
                     f"❌ [Skills: Data Error] El archivo '{file_path}' excede el límite "
@@ -132,7 +136,7 @@ class DataTools:
         return None
 
     def summarize_metrics(self, data_list: Optional[Iterable[Any]]) -> Dict[str, Any]:
-        """Genera un resumen de una secuencia de eventos o métricas.
+        """Genera un resumen estadístico y de conteos de una secuencia de eventos o métricas.
 
         Args:
             data_list (Optional[Iterable[Any]]): Lista o iterable de elementos (diccionarios, números, etc.).
@@ -147,14 +151,14 @@ class DataTools:
         status_counts: Dict[str, int] = {}
 
         for item in items:
-            numeric = _safe_finite_float(item)
+            numeric: Optional[float] = _safe_finite_float(item)
             if numeric is not None:
                 numeric_values.append(numeric)
 
             if isinstance(item, dict):
-                raw_status = item.get("status") or item.get("severity")
+                raw_status: Any = item.get("status") or item.get("severity")
                 if raw_status is not None:
-                    key = str(raw_status).strip().lower()
+                    key: str = str(raw_status).strip().lower()
                     if key:
                         status_counts[key] = status_counts.get(key, 0) + 1
 
