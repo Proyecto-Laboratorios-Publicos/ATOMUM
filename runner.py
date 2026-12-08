@@ -1,23 +1,25 @@
 """
 runner.py
 ---------
-Orquestador principal v5.0 del ciclo de auto-mejora autónoma de ATOMUM.
-Genera propuestas de código, valida AST y pytest, produce diff unificado,
-y publica ramas/PRs reales vía Git local o GitHub REST API.
+Orquestador principal v5.1 del ciclo de auto-mejora autónoma de ATOMUM.
+Integra GoalScheduler, genera propuestas de código, valida AST y pytest,
+produce diff unificado, y publica ramas/PRs reales vía Git local o GitHub REST API.
 """
 
 from __future__ import annotations
 
 import ast
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import difflib
+import inspect
 import json
 import logging
 import os
 import re
 import sys
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Coroutine, Dict, Optional
 
 from atomum.context.service import ContextService
 from atomum.inference.service import InferenceService
@@ -38,6 +40,11 @@ try:
 except Exception:
     GitHubPRClient = None  # type: ignore[assignment]
 
+try:
+    from autonomous_loop.core.scheduler import GoalScheduler
+except Exception:
+    GoalScheduler = None  # type: ignore[assignment]
+
 logger = logging.getLogger("atomum.runner")
 if not logger.handlers:
     _handler = logging.StreamHandler()
@@ -48,8 +55,50 @@ if not logger.handlers:
 logger.setLevel(logging.INFO)
 
 
+def _extract_secret(value: Any) -> str:
+    """Extrae un string limpio desde SecretStr o primitivo."""
+    if value is None:
+        return ""
+    raw = value.get_secret_value() if hasattr(value, "get_secret_value") else str(value)
+    return raw.strip()
+
+
+def _resolve_setting_or_env(attr_names: tuple[str, ...], env_names: tuple[str, ...]) -> str:
+    """Resuelve un secreto o parámetro desde settings o variables de entorno."""
+    for env_key in env_names:
+        env_val = _extract_secret(os.getenv(env_key))
+        if env_val:
+            return env_val
+
+    for attr_name in attr_names:
+        val = _extract_secret(getattr(settings, attr_name, None))
+        if val:
+            return val
+
+    return ""
+
+
+def _run_coro_sync(coro: Coroutine[Any, Any, Any]) -> Any:
+    """Ejecuta una corrutina de forma síncrona incluso si ya hay un event loop activo."""
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+
+    if running_loop is None:
+        return asyncio.run(coro)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
 class AutonomousRunner:
     """Orquestador encargado de ejecutar ciclos autónomos de mejora y apertura de PRs."""
+
+    DEFAULT_TARGET_FILE = "skills/data_tools.py"
+    DEFAULT_GOAL = (
+        "Optimizar manejo de errores, tipado estático y docstrings sin romper compatibilidad."
+    )
 
     def __init__(
         self,
@@ -57,27 +106,32 @@ class AutonomousRunner:
         governance: Optional[GovernanceController] = None,
         pr_approval_callback: Optional[Callable[[Any], bool]] = None,
     ) -> None:
-        self.repo_slug = repo_slug
+        self.repo_slug = _resolve_setting_or_env(
+            ("github_repo", "GITHUB_REPO"),
+            ("ATOMUM_GITHUB_REPO", "GITHUB_REPOSITORY"),
+        ) or repo_slug
         self.context = ContextService()
         self.files = FileTools(base_dir=".")
         self.system = SystemTools()
         self.git_ops = GitOperations(repo_path=".")
         self.governance = governance or GovernanceController(
-            ScopePolicy(allowed_domains=["github.com", repo_slug])
+            ScopePolicy(allowed_domains=["github.com", self.repo_slug])
         )
         self.pr_approval_callback = pr_approval_callback
 
-        api_key = os.getenv("GEMINI_API_KEY") or (
-            settings.GEMINI_API_KEY.get_secret_value()
-            if settings.GEMINI_API_KEY
-            else ""
+        api_key = _resolve_setting_or_env(
+            ("GEMINI_API_KEY", "gemini_api_key"),
+            ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
         )
         if api_key and api_key != "test_stub_key":
             self.inference = InferenceService()
         else:
             self.inference = InferenceService(client=StubInferenceClient())
 
-        self.model_id = settings.MODEL_NAME
+        self.model_id = (
+            _resolve_setting_or_env(("MODEL_NAME", "model_name"), ("ATOMUM_MODEL_NAME",))
+            or "gemini-2.5-flash"
+        )
 
     @staticmethod
     def _fail(
@@ -327,7 +381,7 @@ class AutonomousRunner:
         target_file: str,
         goal: str,
         original_code: str,
-        tasks_data: dict,
+        tasks_data: Any,
         repair_hint: Optional[str] = None,
     ) -> dict:
         system_prompt = (
@@ -456,10 +510,9 @@ class AutonomousRunner:
         pr_body: str,
     ) -> Optional[Dict[str, Any]]:
         """Publica rama, commit sobre el archivo real y PR directo vía GitHub API."""
-        token = os.getenv("GH_TOKEN") or (
-            settings.GH_TOKEN.get_secret_value()
-            if getattr(settings, "GH_TOKEN", None)
-            else ""
+        token = _resolve_setting_or_env(
+            ("GH_TOKEN", "gh_token", "github_api_key"),
+            ("GH_TOKEN", "GITHUB_TOKEN"),
         )
         if not token or GitHubPRClient is None:
             return None
@@ -467,76 +520,155 @@ class AutonomousRunner:
         try:
             client = GitHubPRClient(token=token)
             owner, repo = self.repo_slug.split("/", 1)
+
             if hasattr(client, "create_branch"):
-                client.create_branch(owner=owner, repo=repo, new_branch=branch_name, base_branch="main")
-            if hasattr(client, "upsert_file"):
-                client.upsert_file(
-                    owner=owner,
-                    repo=repo,
-                    path=target_file,
-                    content=updated_code,
-                    message=f"feat(atomum): {pr_title}",
-                    branch=branch_name,
-                )
-            elif hasattr(client, "commit_file"):
-                client.commit_file(
-                    owner=owner,
-                    repo=repo,
-                    path=target_file,
-                    content=updated_code,
-                    message=f"feat(atomum): {pr_title}",
-                    branch=branch_name,
-                )
+                sig = inspect.signature(client.create_branch)
+                if "owner" in sig.parameters:
+                    client.create_branch(
+                        owner=owner, repo=repo, new_branch=branch_name, base_branch="main"
+                    )
+                else:
+                    client.create_branch(
+                        repo=self.repo_slug, new_branch=branch_name, base_branch="main"
+                    )
+
+            for method_name in ("upsert_file", "commit_file"):
+                method = getattr(client, method_name, None)
+                if method is None:
+                    continue
+                sig = inspect.signature(method)
+                if "owner" in sig.parameters:
+                    method(
+                        owner=owner,
+                        repo=repo,
+                        path=target_file,
+                        content=updated_code,
+                        message=f"feat(atomum): {pr_title}",
+                        branch=branch_name,
+                    )
+                else:
+                    method(
+                        repo=self.repo_slug,
+                        path=target_file,
+                        content=updated_code,
+                        message=f"feat(atomum): {pr_title}",
+                        branch=branch_name,
+                    )
+                break
+
             if hasattr(client, "create_pull_request"):
-                return client.create_pull_request(
-                    owner=owner,
-                    repo=repo,
-                    title=f"[ATOMUM] {pr_title}",
-                    body=pr_body,
-                    head=branch_name,
-                    base="main",
-                )
+                sig = inspect.signature(client.create_pull_request)
+                if "owner" in sig.parameters:
+                    raw_pr = client.create_pull_request(
+                        owner=owner,
+                        repo=repo,
+                        title=f"[ATOMUM] {pr_title}",
+                        body=pr_body,
+                        head=branch_name,
+                        base="main",
+                    )
+                else:
+                    raw_pr = client.create_pull_request(
+                        repo=self.repo_slug,
+                        title=f"[ATOMUM] {pr_title}",
+                        body=pr_body,
+                        head=branch_name,
+                        base="main",
+                    )
+                if isinstance(raw_pr, dict):
+                    normalized = dict(raw_pr)
+                    pr_url = normalized.get("pr_url") or normalized.get("html_url")
+                    if pr_url:
+                        normalized["pr_url"] = pr_url
+                        normalized.setdefault("status", "created")
+                    return normalized
         except Exception as exc:
             logger.warning("⚠️ [Runner:GitHubAPI] Fallo en publicación directa vía API: %s", exc)
         return None
 
+    def _resolve_target_and_goal(
+        self,
+        target_file: Optional[str],
+        goal: Optional[str],
+    ) -> tuple[str, str, Optional[str]]:
+        """Resuelve archivo objetivo y directiva usando GoalScheduler si no fueron forzados."""
+        scheduled_goal_id: Optional[str] = None
+        resolved_target = (target_file or "").strip()
+        resolved_goal = (goal or "").strip()
+
+        if (not resolved_target or not resolved_goal) and GoalScheduler is not None:
+            try:
+                next_goal = GoalScheduler.select_next_goal(repo_root=".")
+                scheduled_goal_id = next_goal.id
+                if not resolved_target:
+                    resolved_target = next_goal.target_file or (
+                        next_goal.context_files[0]
+                        if next_goal.context_files
+                        else self.DEFAULT_TARGET_FILE
+                    )
+                if not resolved_goal:
+                    resolved_goal = next_goal.description
+            except Exception as exc:
+                logger.warning("⚠️ [Runner:Scheduler] No se pudo consultar GoalScheduler: %s", exc)
+
+        return (
+            resolved_target or self.DEFAULT_TARGET_FILE,
+            resolved_goal or self.DEFAULT_GOAL,
+            scheduled_goal_id,
+        )
+
     async def propose_improvement(
         self,
-        target_file: str = "skills/data_tools.py",
-        goal: str = "Optimizar manejo de errores, tipado estático y docstrings sin romper compatibilidad.",
+        target_file: Optional[str] = None,
+        goal: Optional[str] = None,
         open_pr: bool = True,
     ) -> dict:
-        logger.info(f"🚀 [Runner] Iniciando ciclo de auto-mejora sobre '{target_file}'...")
+        if self.governance.emergency_stop.is_triggered:
+            reason = self.governance.emergency_stop.halt_reason or "EmergencyStop activo"
+            return self._fail(
+                "emergency_stop",
+                f"Ciclo detenido antes de iniciar por EmergencyStop: {reason}",
+                status="blocked",
+            )
+
+        resolved_target, resolved_goal, scheduled_goal_id = self._resolve_target_and_goal(
+            target_file, goal
+        )
+
+        logger.info(
+            f"🚀 [Runner] Iniciando ciclo de auto-mejora sobre '{resolved_target}'..."
+        )
         await self.context.set(
             "last_runner_cycle",
             {
-                "target_file": target_file,
-                "goal": goal,
+                "target_file": resolved_target,
+                "goal": resolved_goal,
+                "scheduled_goal_id": scheduled_goal_id,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             },
         )
 
-        original_code = self.files.read_text_file(target_file)
+        original_code = self.files.read_text_file(resolved_target)
         if original_code is None:
             return self._fail(
                 "read_target_file",
-                f"No se pudo leer '{target_file}'. Verifica que la ruta relativa exista en el repositorio.",
+                f"No se pudo leer '{resolved_target}'. Verifica que la ruta relativa exista en el repositorio.",
             )
 
         tasks_data = self.files.read_json_file("tasks.json") or {}
         attempt = await self._request_code_proposal(
-            target_file=target_file,
-            goal=goal,
+            target_file=resolved_target,
+            goal=resolved_goal,
             original_code=original_code,
             tasks_data=tasks_data,
         )
         if not attempt["ok"]:
             logger.warning(
-                f"⚠️ [Runner:{attempt.get('stage', 'proposal')}] Reintentando propuesta para '{target_file}' tras error: {attempt['error']}"
+                f"⚠️ [Runner:{attempt.get('stage', 'proposal')}] Reintentando propuesta para '{resolved_target}' tras error: {attempt['error']}"
             )
             attempt = await self._request_code_proposal(
-                target_file=target_file,
-                goal=goal,
+                target_file=resolved_target,
+                goal=resolved_goal,
                 original_code=original_code,
                 tasks_data=tasks_data,
                 repair_hint=attempt["error"],
@@ -552,19 +684,19 @@ class AutonomousRunner:
         updated_code = proposal["updated_code"]
         pr_title = proposal["title"]
         pr_summary = proposal["summary"]
-        unified_diff = self._build_unified_diff(target_file, original_code, updated_code)
+        unified_diff = self._build_unified_diff(resolved_target, original_code, updated_code)
 
         if updated_code.strip() == original_code.strip():
             return {
                 "status": "noop",
-                "target_file": target_file,
+                "target_file": resolved_target,
                 "message": "El núcleo determinó que no se requieren cambios.",
             }
 
-        if not self.files.write_text_file(target_file, updated_code):
+        if not self.files.write_text_file(resolved_target, updated_code):
             return self._fail(
                 "write_target_file",
-                f"Escritura bloqueada en '{target_file}' por políticas de FileTools.",
+                f"Escritura bloqueada en '{resolved_target}' por políticas de FileTools.",
                 status="blocked",
             )
 
@@ -572,17 +704,17 @@ class AutonomousRunner:
             f"{sys.executable} -m pytest tests/unit "
             "--ignore=tests/unit/memory/semantic/test_semantic_memory_manager.py -q"
         )
-        raw_test_output = self.system.execute_safe_command(pytest_cmd, timeout_sec=45)
+        raw_test_output = self.system.execute_safe_command(pytest_cmd, timeout_sec=60)
         tests_failed, test_summary = self._normalize_command_output(raw_test_output)
 
         if tests_failed:
-            self.files.write_text_file(target_file, original_code)
+            self.files.write_text_file(resolved_target, original_code)
             return self._fail(
                 "pytest_validation",
                 "Los tests unitarios fallaron. Cambios revertidos automáticamente.",
                 status="reverted",
                 details={
-                    "target_file": target_file,
+                    "target_file": resolved_target,
                     "title": pr_title,
                     "summary": pr_summary,
                     "candidate_code": updated_code,
@@ -592,10 +724,10 @@ class AutonomousRunner:
             )
 
         if not open_pr:
-            self.files.write_text_file(target_file, original_code)
+            self.files.write_text_file(resolved_target, original_code)
             return {
                 "status": "staged_local",
-                "target_file": target_file,
+                "target_file": resolved_target,
                 "title": pr_title,
                 "summary": pr_summary,
                 "candidate_code": updated_code,
@@ -603,15 +735,15 @@ class AutonomousRunner:
                 "test_output": test_summary,
             }
 
-        allowed_pr, auth_reason = self._authorize_pr_creation(target_file)
+        allowed_pr, auth_reason = self._authorize_pr_creation(resolved_target)
         if not allowed_pr:
-            self.files.write_text_file(target_file, original_code)
+            self.files.write_text_file(resolved_target, original_code)
             return self._fail(
                 "governance_authorization",
                 auth_reason,
                 status="blocked",
                 details={
-                    "target_file": target_file,
+                    "target_file": resolved_target,
                     "title": pr_title,
                     "summary": pr_summary,
                     "candidate_code": updated_code,
@@ -623,8 +755,8 @@ class AutonomousRunner:
         branch_name = f"atomum/proposal-{stamp}"
         pr_body = (
             f"### Propuesta Autónoma de ATOMUM\n\n"
-            f"- **Archivo modificado:** `{target_file}`\n"
-            f"- **Objetivo:** {goal}\n"
+            f"- **Archivo modificado:** `{resolved_target}`\n"
+            f"- **Objetivo:** {resolved_goal}\n"
             f"- **Resumen técnico:** {pr_summary}\n"
             f"- **Validación AST & Pytest:** `{test_summary}`\n"
         )
@@ -643,11 +775,13 @@ class AutonomousRunner:
                 head_branch=f"{self.repo_slug.split('/')[0]}:{branch_name}",
                 repo_slug=self.repo_slug,
             )
+            if hasattr(self.git_ops, "checkout_branch"):
+                self.git_ops.checkout_branch("main")
         else:
-            self.files.write_text_file(target_file, original_code)
+            self.files.write_text_file(resolved_target, original_code)
             api_pr = self._publish_via_github_api(
                 branch_name=branch_name,
-                target_file=target_file,
+                target_file=resolved_target,
                 updated_code=updated_code,
                 pr_title=pr_title,
                 pr_body=pr_body,
@@ -661,7 +795,7 @@ class AutonomousRunner:
                     status="committed_local",
                     details={
                         "branch": branch_name,
-                        "target_file": target_file,
+                        "target_file": resolved_target,
                         "title": pr_title,
                         "summary": pr_summary,
                         "candidate_code": updated_code,
@@ -670,13 +804,14 @@ class AutonomousRunner:
                     },
                 )
 
-        if pr_res.get("status") not in ("ok", "created", "created_with_approval") and not pr_res.get("pr_url"):
+        pr_url = pr_res.get("pr_url") or pr_res.get("html_url")
+        if pr_res.get("status") not in ("ok", "created", "created_with_approval") and not pr_url:
             return self._fail(
                 "github_pr_api",
                 pr_res.get("message") or pr_res.get("error") or "GitHub API rechazó la creación del PR.",
                 details={
                     "branch": branch_name,
-                    "target_file": target_file,
+                    "target_file": resolved_target,
                     "title": pr_title,
                     "summary": pr_summary,
                     "candidate_code": updated_code,
@@ -685,11 +820,17 @@ class AutonomousRunner:
                 },
             )
 
-        logger.info(f"✅ [Runner] Pull Request abierto en {pr_res.get('pr_url')}")
+        if scheduled_goal_id and GoalScheduler is not None:
+            try:
+                GoalScheduler.mark_goal_status(scheduled_goal_id, "completed", repo_root=".")
+            except Exception as exc:
+                logger.warning("⚠️ [Runner:Scheduler] No se pudo marcar goal como completado: %s", exc)
+
+        logger.info(f"✅ [Runner] Pull Request abierto en {pr_url}")
         return {
             "status": "pr_opened",
             "branch": branch_name,
-            "target_file": target_file,
+            "target_file": resolved_target,
             "title": pr_title,
             "summary": pr_summary,
             "candidate_code": updated_code,
@@ -698,8 +839,19 @@ class AutonomousRunner:
             "pr": pr_res,
         }
 
-    def run_cycle(self):
-        result = asyncio.run(self.propose_improvement())
+    def run_cycle(
+        self,
+        target_file: Optional[str] = None,
+        goal: Optional[str] = None,
+        open_pr: bool = True,
+    ) -> Dict[str, Any]:
+        result = _run_coro_sync(
+            self.propose_improvement(
+                target_file=target_file,
+                goal=goal,
+                open_pr=open_pr,
+            )
+        )
         logger.info(f"✨ [Runner] Resultado del ciclo: {result}")
         return result
 
