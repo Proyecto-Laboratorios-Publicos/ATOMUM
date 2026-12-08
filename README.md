@@ -2,7 +2,7 @@
 
 🚀 **[Abrir ATOMUM — Centro de Control Autónomo en Streamlit](https://atomum-4q6wztkaf77phzygcghzbl.streamlit.app/)**
 
-Plataforma modular de ingeniería de IA y ciberseguridad ofensiva/defensiva diseñada para ejecutar directivas técnicas, gestionar ciclos controlados de auto-mejora de código mediante Pull Requests en GitHub y realizar auditorías de red asíncronas desde un panel operativo en tiempo real.
+Plataforma modular de ingeniería de IA y ciberseguridad ofensiva/defensiva diseñada para ejecutar directivas técnicas, coordinar agentes especialistas en un SOC autónomo, gestionar ciclos controlados de auto-mejora de código mediante Pull Requests en GitHub y realizar auditorías de red, TLS/PQC y CBOM desde un panel operativo en tiempo real.
 
 ```text
 +-------------------------------------------------------+
@@ -12,48 +12,48 @@ Plataforma modular de ingeniería de IA y ciberseguridad ofensiva/defensiva dise
 |               |               |               |
 +-------+-------+ +-----+-------+ +-----+-------+ +-----+-------+
 |   Consola     | | Multi-Agente  | | Auto-Mejora | | PortScanner |
-|   Cognitiva   | | Orquestación  | | & GitHub PR | | & Audit UI  |
+|   Cognitiva   | | Orquestación  | | & GitHub PR | | & CBOM/Audit|
 +---------------+ +-------------+ +-------------+ +-------------+
 ```
 
 
 ## ⚙️ Componentes Clave (/core, /atomum, /autonomous_loop & /security)
 
-- **core/governance.py & pr_guard.py:** Capa de gobernanza, control de alcance, `EmergencyStop`, aprobación humana obligatoria (*Human-in-the-Loop*) y registro de auditoría inmutable. Valida el impacto de las acciones y sella evidencia técnica.
+- **core/governance.py & pr_guard.py:** Capa de gobernanza, control de alcance (ScopeGuard / ScopePolicy), EmergencyStop, aprobación humana obligatoria (Human-in-the-Loop), evidencia validada (ValidatedEvidence) y cadena de auditoría inmutable con SHA-256 (verify_audit_chain).
 
-- **autonomous_loop/github_pr_client.py:** Cliente especializado para interactuar con la API de GitHub mediante tokens cifrados, automatizando la creación segura de Pull Requests tras validaciones robustas.
+- **autonomous_loop.py & autonomous_loop/github_pr_client.py:** Bucle autónomo SOC (SOCIncidentStage y roles threat_intel, recon, mitigation, cognitive), priorización de cola en tasks.json, sanitización contra Prompt Injection, guardado atómico y creación segura de Pull Requests en GitHub mediante tokens cifrados.
 
-- **security/mitre/:** Framework de mapeo de tácticas y técnicas MITRE ATT&CK. Orquesta el análisis de amenazas centralizado en el SOC autónomo con validadores Pydantic estrictos en todos los agentes.
+- **security/cve_cbom.py:** Correlación determinista de banners y dependencias contra catálogo CPE/CVE (OfflineCPERepository con caché TTL) y análisis criptográfico / Post-Cuántico (CBOMAnalyzer y CBOMAsset sellado con SHA-256).
   
-- **security/mitigation/:** Motor de contención y remediación que responde dinámicamente a las amenazas identificadas, ejecutando acciones como aislamiento de hosts y revocación de credenciales.
+- **security/port_scanner/:** Escáner asíncrono endurecido (HardenedPortDetector) con soporte async y síncrono (scan_ports_sync), detección de anomalías de borde (CDN/WAF), extracción de cabeceras HTTP y auditoría TLS/PQC (TLSAuditor).
   
-- **atomum/inference/ & runner.py:** Orquestador multi-agente que conecta motores cognitivos y ejecuta tareas desacopladas, validando sintácticamente el código candidato mediante AST.
+- **security/mitre/ & security/mitigation/:** Mapeo de tácticas y técnicas MITRE ATT&CK con validadores Pydantic y motor de contención/remediación.
 
-- **security/port_scanner/:** Escáner asíncrono de puertos de alto rendimiento con resolución DNS, banner grabbing y auditorías detalladas.
+- **atomum/inference/ & runner.py:** Orquestador multi-agente conectado a Google Gemini (gemini-3.5-flash-lite / gemini-2.5-flash) que valida sintácticamente el código candidato mediante AST, ejecuta pytest y abre PRs gobernados.
 
 ## 🧬 Gobernanza Autónoma y Aprobación Humana (Human-in-the-Loop)
 
 Toda propuesta crítica o de alto impacto originada por los agentes autónomos atraviesa un workflow protegido e inmutable antes de impactar en el repositorio remoto:
 
-1. **Validación Sintáctica (AST):** El sistema parsea el código candidato en búsqueda de errores o truncamientos mediante validación obligatoria.
+1. **Validación Sintáctica (AST) y Pruebas:** El sistema parsea el código candidato en búsqueda de errores o truncamientos y ejecuta validaciones/tests antes de proponer cambios.
 
-2. **Evaluación de Gobernanza:** El `GovernanceController` clasifica el impacto de la acción y evalúa si la directiva requiere aprobación explícita.
+2. **Evaluación de Gobernanza:** El GovernanceController verifica ScopeGuard y EmergencyStop, clasifica el impacto de la acción y evalúa si requiere aprobación explícita.
 
-3. **Compuerta de Revisión Humana:** En caso de requerir aprobación, se pausa la ejecución local y se requiere el visto bueno del supervisor humano a través de la interfaz de Streamlit antes de avanzar a la creación del PR.
+3. **Compuerta de Revisión Humana:** En caso de requerir aprobación, se pausa la ejecución local o de PR y se requiere el visto bueno del supervisor humano a través de la interfaz de Streamlit antes de avanzar.
 
-4. **Despliegue Asíncrono y Auditoría:** Una vez aprobado, el `GitHubPRClient` publica el cambio y el sistema registra el outcome de manera imborrable en el log de eventos.
+4. **Despliegue Asíncrono y Auditoría SHA-256:** Una vez aprobado, se publica el cambio, se sella la evidencia técnica (ValidatedEvidence) y se registra el resultado en la cadena de auditoría encadenada con SHA-256 y en la bitácora compartida.
 
 ## 🛡️ Mapeo de Seguridad con MITRE ATT&CK
 
-La plataforma integra de forma nativa el marco MITRE ATT&CK en cada uno de sus agentes especialistas. Esto permite que tanto la inteligencia de amenazas, el análisis de vulnerabilidades como las revisiones de código utilicen un lenguaje estándar y unificado para categorizar tácticas y técnicas, facilitando la auditoría forense y la respuesta automática ante incidentes.
+La plataforma integra de forma nativa el marco MITRE ATT&CK en cada uno de sus agentes especialistas. Esto permite que la inteligencia de amenazas, la correlación CBOM/CVE, el reconocimiento de superficie y las revisiones de código utilicen un lenguaje estándar y unificado para categorizar tácticas y técnicas, facilitando la auditoría forense y la respuesta ante incidentes.
 
 ## 🧠 Orquestación Multi-Agente y Flujo Modular
 
-El núcleo de ATOMUM desacopla el razonamiento de la ejecución mediante una arquitectura de agentes especializados:
+El núcleo de ATOMUM desacopla el razonamiento de la ejecución mediante una arquitectura de agentes y workers especializados:
 
-- **Cognitive Planner:** Recibe la instrucción técnica del usuario y descompone el objetivo en un plan estructurado, validando la viabilidad y alcance de las acciones solicitadas.
+- **Agentes SOC** Enruta tareas priorizadas desde tasks.json a través de los roles threat_intel, recon, mitigation y cognitive, recorriendo las etapas formales detectado, enriquecido, evaluado, gobernado, mitigado y verificado.
   
-- **Autonomous Runner:** Toma el plan generado y coordina la ejecución asíncrona a través de los servicios de inferencia y los módulos operativos, asegurando que cada paso cumpla con las guardrails de gobernanza antes de cualquier interacción con el repositorio o la red.
+- **Cognitive Planner & Autonomous Runner:** Descompone objetivos técnicos, coordina la inferencia con Gemini y ejecuta ciclos de auto-mejora (self_improve) o ciclos SOC (autonomous_cycle) en GitHub Actions (.github/workflows/autonomous_soc.yml).
   
 
 ## ⚡ Stack Tecnológico
@@ -62,57 +62,71 @@ El núcleo de ATOMUM desacopla el razonamiento de la ejecución mediante una arq
 
 - Streamlit (Interfaz gráfica de operaciones en tiempo real)
 
-- Google GenAI SDK (Inferencia avanzada con modelos cognitivos)
+- Google GenAI SDK / Gemini (Inferencia cognitiva y triaje técnico)
+
+- GitHub Actions (Workers programados y bajo demanda con serialización por concurrency y publicación de artefactos forenses)
+
+- PostgreSQL + Redis (Persistencia cloud desacoplada y caché rápida de estado)
 
 - Aiohttp & Aiohttp-Retry (Gestión de red asíncrona de alto rendimiento)
 
-- Pandas / PyPDF2 / Python-Docx (Procesamiento y exportación de informes)
-
-- Pydantic (Validación de esquemas y tipos de datos)  
+- Pydantic & Pytest (Validación estricta de esquemas y pruebas automatizadas)
 
 
 ## 💾 Arquitectura de Memoria y Persistencia (Módulos /memory)
 
 El sistema implementa un modelo de memoria híbrido y desacoplado para garantizar la trazabilidad, el contexto a largo plazo y la autoevaluación:
 
-- **memory/store.py (PersistentStore):** Gestor central de transacciones que combina **Redis** (para caché rápida de estado) y **PostgreSQL** (para almacenamiento inmutable a largo plazo de registros de ejecución e históricos).
+- **memory/store.py (PersistentStore):** Gestor central de transacciones que combina Redis (para caché rápida de estado) y PostgreSQL (para almacenamiento inmutable a largo plazo de registros de ejecución, históricos y purga de registros expirados).
 
-- **memory/context_manager.py (ContextManager):** Administrador de contexto del sistema, conectado directamente a la infraestructura de datos para registrar y recuperar eventos críticos, garantizando que el estado del agente sea persistente y robusto tras reinicios.
+- **memory/context_manager.py (ContextManager):** Administrador de contexto del sistema, conectado directamente a la infraestructura de datos para registrar y recuperar eventos críticos en formato UTC estandarizado.
 
-- **memory/episodic/ & memory/semantic/:** Estructuras dedicadas a almacenar eventos específicos y conocimientos estructurados del dominio (amenazas, políticas, activos), todos alineados con timezones en formato UTC estandarizado.
+- **memory/episodic/ & memory/semantic/:** Estructuras dedicadas a almacenar eventos específicos y conocimientos estructurados del dominio (amenazas, políticas, activos y snapshots de auditoría).
 
 
 ## 🗺️ Roadmap & Próximas Actualizaciones
 
-- [ ] Correlación Offline de CVEs (cpe_database.json): Mapeo local ultraligero entre banners de servicio y vulnerabilidades/CVSS sin requerir bases de datos pesadas.
+- [x] Correlación CPE/CBOM y postura criptográfica/PQC (security/cve_cbom.py con caché TTL y hash SHA-256).
+
+- [x] Escáner TCP endurecido y auditoría TLS (security/port_scanner/ con detección de anomalías de borde y modo síncrono/asíncrono).
+
+- [x] Bucle autónomo SOC con máquina de estados, priorización en tasks.json, cadena SHA-256 y exportación de auditoría.
 
 - [ ] Escaneo de Aplicaciones Web (DAST): Fuzzing asíncrono de directorios, detección de tecnologías web y auditoría de cabeceras HTTP/HTTPS (HSTS, CSP, X-Frame-Options).
 
-- [ ] Mapeo Topológico de Red (CIDR): Barrido de hosts activos en rangos completos de subred (ej. 192.168.1.0/24) y graficado de nodos vivos previo al escaneo de puertos.  
+- [ ] Mapeo Topológico de Red (CIDR): Barrido de hosts activos en rangos completos de subred (ej. 192.168.1.0/24) y graficado de nodos vivos previo al escaneo de puertos.
 
 
-```markdown
 ## 🛠️ Requisitos de Entorno y Ejecución
 
-Para ejecutar el sistema localmente o en un entorno cloud (como Streamlit Cloud), asegúrate de configurar las siguientes variables de entorno:
+Para ejecutar el sistema localmente, en GitHub Actions o en Streamlit Cloud, configura las variables correspondientes:
+
+```markdown
+- **GEMINI_API_KEY:** Clave de API de Gemini para el motor cognitivo.
 
 - **GH_TOKEN:** Token de acceso personal con permisos para crear Pull Requests.
 
-- **GEMINI_API_KEY:** Clave de API de Gemini para el motor de inferencia.
+- **POSTGRES_DATABASE_URL / UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN:** Credenciales para persistencia cloud y caché.
 
-Asegúrate también de que los archivos necesarios para los módulos visuales (como el escáner de puertos) estén correctamente ubicados en sus respectivas carpetas.
+- **ATOMUM_ALLOWED_DOMAINS / ATOMUM_EMERGENCY_STOP:** Control de alcance de ScopeGuard y interruptor de parada de emergencia.
+
 ```
 
 ## 📂 Estructura del Proyecto
 ```text
 ATOMUM/
-├── atomum/            # Capa de inferencia desacoplada (GroqClient, InferenceService)
-├── core/              # Motor principal, guardrails y cliente HTTP asíncrono
-├── security/          # Escáner TCP asíncrono, análisis de riesgos y reportes
-├── skills/            # Herramientas modulares de sistema y procesamiento de datos
+├── .github/           # Workflows de CI y workers autónomos (autonomous_soc.yml)
+├── atomum/            # Capa de inferencia y servicios cognitivos
+├── autonomous_loop/   # Cliente de PRs en GitHub y submódulos de orquestación
+├── core/              # Motor principal, gobernanza SHA-256, guardrails y políticas
+├── memory/            # PersistentStore, ContextManager, memoria episódica/semántica
+├── security/          # Escáner TCP/TLS, CBOM/CPE, MITRE ATT&CK y mitigación
+├── skills/            # Herramientas modulares de sistema, Git y datos
 ├── tests/             # Suite de pruebas unitarias automatizadas (pytest)
 ├── app.py             # Interfaz principal de control en Streamlit
-├── runner.py          # Orquestador autónomo y flujo de PRs en GitHub
+├── autonomous_loop.py # Bucle autónomo SOC v5.3 y máquina de estados
+├── runner.py          # Orquestador de auto-mejora y flujo de PRs en GitHub
+├── tasks.json         # Cola operativa priorizada de misiones SOC
 └── cli.py             # Interfaz de ejecución por línea de comandos
 ```
 
@@ -120,32 +134,35 @@ ATOMUM/
 
 **1. Clonar el repositorio:**
    ```bash
-   git clone https://github.com/Proyecto-Laboratorios-Publicos/ATOMUM.git
-   cd ATOMUM
+git clone [https://github.com/Proyecto-Laboratorios-Publicos/ATOMUM.git](https://github.com/Proyecto-Laboratorios-Publicos/ATOMUM.git)
+cd ATOMUM
    ```
 
 **2. Instalar dependencias:**
 
    ```bash
-   pip install -r requirements.txt
+pip install -r requirements.txt
    ```
 
 **3. Configurar variables de entorno (o secrets en Streamlit):**
    ```env
-   GEMINI_API_KEY=tu_clave_de_api_aqui
-   ATOMUM_LLM_MODEL=motor_LLM
+GEMINI_API_KEY=tu_clave_de_api_aqui
+GH_TOKEN=tu_token_de_github_aqui
+ATOMUM_LLM_MODEL=gemini-3.5-flash-lite
    ```
 **4. Ejecutar la interfaz de control:**
    ```bash
-   streamlit run app.py
+streamlit run app.py
    ```
 
 ## 🛡️ Principios Operativos 
 
-Seguridad Primero: Ninguna directiva evade los guardarraíses constitucionales. 
+- **Seguridad Primero:** Ninguna directiva evade los guardarraíses constitucionales, ScopeGuard, PromptInjectionGuard ni EmergencyStop.
 
-Resiliencia: Reintentos automáticos y manejo elegante de excepciones de red para evitar interrupciones en el bucle principal.   
+- **Evidencia Verificable:** Cada ejecución relevante queda trazada con sellado SHA-256 y bitácoras sincronizadas.
+
+- **Resiliencia:** Reintentos automáticos, guardado atómico y manejo elegante de excepciones de red o subprocesos.
 
 ---
 
-**Versión actual:** `ATOMUM v4.0` · **Estado:** Producción / Auditoría Activa · **Licencia:** Apache-2.0
+**Versión actual:** `ATOMUM v5.0` · **Estado:** Producción / Auditoría Activa · **Licencia:** Apache-2.0
