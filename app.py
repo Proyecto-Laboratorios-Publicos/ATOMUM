@@ -1,7 +1,7 @@
 """
-ATOMUM: Centro de Control Autónomo (v5.0)
-Panel principal unificado con Consola Cognitiva, Ciclo de Auto-Mejora Gobernado
-y Escáner de Puertos TCP con Telemetría CBOM.
+ATOMUM: Centro de Control Autónomo (v5.1)
+Panel principal unificado con Consola Cognitiva, Ciclo de Auto-Mejora Gobernado,
+Orquestación Remota vía GitHub Actions Workers y Escáner de Puertos TCP con Telemetría CBOM.
 """
 
 from __future__ import annotations
@@ -53,6 +53,13 @@ except BaseException as exc:  # Captura KeyError / _DeadlockError en recargas en
     StubInferenceClient = None  # type: ignore[assignment]
     CognitivePlanner = None  # type: ignore[assignment]
     AutonomousRunner = None  # type: ignore[assignment]
+
+try:
+    from memory.context_manager import ContextManager
+    from memory.store import PersistentStore
+except Exception:
+    ContextManager = None  # type: ignore[assignment]
+    PersistentStore = None  # type: ignore[assignment]
 
 
 def load_atomum_modular_core() -> Tuple[Any, Any, Any, Any, str]:
@@ -193,6 +200,17 @@ inject_css(CYBERPUNK_CSS)
 inference, context_store, planner, auto_runner, active_mode = load_atomum_modular_core()
 
 
+@st.cache_resource
+def get_shared_telemetry():
+    """Instancia compartida de memoria distribuida (PostgreSQL + Upstash Redis)."""
+    ctx_mgr = ContextManager() if ContextManager is not None else None
+    p_store = PersistentStore() if PersistentStore is not None else None
+    return ctx_mgr, p_store
+
+
+shared_context_mgr, shared_persistent_store = get_shared_telemetry()
+
+
 async def _safe_context_set(key: str, value: Dict[str, Any]) -> None:
     if context_store is None:
         return
@@ -243,7 +261,7 @@ st.markdown(
     """
 <div class="card">
     <h1 style="color:var(--accent);margin-top:0;">🤖 ATOMUM: Centro de Control Autónomo</h1>
-    <p>Panel de operaciones SOC Autónomo v5.0. Envía directivas técnicas, gestiona el ciclo de auto-mejora gobernado o audita redes con telemetría CBOM.</p>
+    <p>Panel de operaciones SOC Autónomo v5.1. Envía directivas técnicas, orquesta workers autónomos en GitHub Actions y audita redes con telemetría CBOM.</p>
 </div>
 """,
     unsafe_allow_html=True,
@@ -256,7 +274,7 @@ if core_import_error is not None:
     )
 
 tab_ops, tab_self_improve, tab_scanner = st.tabs(
-    ["⚡ Consola Cognitiva", "🧬 Auto-Mejora & GitHub PRs", "🛡️ Escáner de Puertos TCP"]
+    ["⚡ Consola Cognitiva", "🧬 Auto-Mejora & GitHub Workers", "🛡️ Escáner de Puertos TCP"]
 )
 
 # -----------------------------------------------------------------
@@ -276,6 +294,8 @@ with tab_ops:
                 response_output = run_async(execute_modular_pipeline(user_input))
                 st.session_state["last_response"] = response_output
                 st.session_state["last_input"] = user_input
+                if shared_context_mgr is not None:
+                    shared_context_mgr.log_event("UI_DIRECTIVE_EXECUTED", user_input[:200])
             except Exception as exc:
                 st.error(f"Error en el núcleo modular: {exc}")
 
@@ -291,7 +311,7 @@ with tab_ops:
         st.markdown(st.session_state["last_response"])
 
 # -----------------------------------------------------------------
-# PESTAÑA 2: Laboratorio de Auto-Mejora (GitHub PR Loop)
+# PESTAÑA 2: Laboratorio de Auto-Mejora & Workers Remotos
 # -----------------------------------------------------------------
 with tab_self_improve:
     gh_token_val = (
@@ -334,7 +354,7 @@ with tab_self_improve:
             "Publicar rama y abrir Pull Request real en GitHub (requiere GH_TOKEN)",
             value=gh_configured,
         )
-        trigger_evolution = st.form_submit_button("Iniciar Ciclo de Auto-Mejora 🧬")
+        trigger_evolution = st.form_submit_button("Iniciar Ciclo Local en Streamlit 🧬")
 
     if trigger_evolution:
         chosen_file = custom_file.strip() if custom_file.strip() else target_file
@@ -388,6 +408,85 @@ with tab_self_improve:
         with st.expander("🧾 Diagnóstico Técnico Completo (JSON)"):
             st.json(res)
 
+    # -----------------------------------------------------------------
+    # Orquestación Remota: GitHub Actions Worker (Zero-Cost Background)
+    # -----------------------------------------------------------------
+    st.markdown("---")
+    st.markdown("#### ☁️ Delegar Ejecución Pesada a GitHub Actions Worker (`autonomous_soc.yml`)")
+    st.caption(
+        "Ejecuta tareas en segundo plano en los runners gratuitos de GitHub sin consumir RAM de Streamlit Cloud. "
+        "Los resultados se sincronizan automáticamente en PostgreSQL y Redis."
+    )
+
+    col_w1, col_w2, col_w3 = st.columns([2, 2, 1])
+    with col_w1:
+        if st.button("🚀 Lanzar Auto-Mejora en Worker Remoto", disabled=not (gh_configured and GitHubPRClient)):
+            try:
+                client = GitHubPRClient(token=gh_token_val)
+                chosen_file = custom_file.strip() if custom_file.strip() else target_file
+                dispatch_res = client.trigger_workflow(
+                    workflow_id="autonomous_soc.yml",
+                    inputs={
+                        "mode": "self_improve",
+                        "target_file": chosen_file,
+                        "goal": improvement_goal,
+                    },
+                )
+                if shared_context_mgr is not None:
+                    shared_context_mgr.log_event(
+                        "REMOTE_WORKER_DISPATCHED",
+                        f"self_improve sobre {chosen_file}",
+                    )
+                st.success(
+                    f"✅ Worker lanzado en GitHub Actions. [Ver ejecución en vivo]({dispatch_res['actions_url']})"
+                )
+            except Exception as exc:
+                st.error(f"❌ Error disparando worker remoto: {exc}")
+
+    with col_w2:
+        if st.button("🔄 Ejecutar Cola SOC (tasks.json) en Worker", disabled=not (gh_configured and GitHubPRClient)):
+            try:
+                client = GitHubPRClient(token=gh_token_val)
+                dispatch_res = client.trigger_workflow(
+                    workflow_id="autonomous_soc.yml",
+                    inputs={"mode": "autonomous_cycle", "max_cycles": "5"},
+                )
+                if shared_context_mgr is not None:
+                    shared_context_mgr.log_event(
+                        "REMOTE_WORKER_DISPATCHED",
+                        "autonomous_cycle (max_cycles=5)",
+                    )
+                st.success(
+                    f"✅ Bucle autónomo iniciado en segundo plano. [Ver logs en Actions]({dispatch_res['actions_url']})"
+                )
+            except Exception as exc:
+                st.error(f"❌ Error disparando bucle remoto: {exc}")
+
+    with col_w3:
+        refresh_runs = st.button("↻ Actualizar Estado")
+
+    if gh_configured and GitHubPRClient is not None:
+        if refresh_runs or "recent_gh_runs" not in st.session_state:
+            try:
+                client = GitHubPRClient(token=gh_token_val)
+                st.session_state["recent_gh_runs"] = client.get_recent_workflow_runs(
+                    workflow_id="autonomous_soc.yml", limit=5
+                )
+            except Exception:
+                st.session_state["recent_gh_runs"] = []
+
+        runs = st.session_state.get("recent_gh_runs") or []
+        if runs:
+            with st.expander("📡 Últimas Ejecuciones del Worker en GitHub Actions", expanded=False):
+                for r in runs:
+                    r_status = r.get("status") or "unknown"
+                    r_concl = r.get("conclusion") or "en curso"
+                    badge = "🟢" if r_concl == "success" else ("🟡" if r_status != "completed" else "🔴")
+                    st.markdown(
+                        f"- {badge} **Run #{r.get('id')}** (`{r.get('event')}`) — Estado: `{r_status}` / `{r_concl}` · "
+                        f"`{r.get('created_at')}` · [Abrir log]({r.get('html_url')})"
+                    )
+
     st.markdown("---")
 
     if pr_guard_ui_available and render_protected_pr_section is not None:
@@ -411,7 +510,29 @@ with tab_scanner:
 
 st.markdown("---")
 
-with st.expander("🩺 Telemetría y Salud del Plano de Gobernanza (SOC v5.0)"):
+# -----------------------------------------------------------------
+# Bitácora Compartida en Tiempo Real (PostgreSQL + Upstash Redis)
+# -----------------------------------------------------------------
+with st.expander("📜 Bitácora Compartida del SOC (Memoria Persistente Cloud)"):
+    col_log_btn, _ = st.columns([1, 4])
+    with col_log_btn:
+        if st.button("🔄 Refrescar Eventos"):
+            st.rerun()
+
+    if shared_context_mgr is not None:
+        recent_events = shared_context_mgr.get_recent_events(limit=15)
+        if recent_events:
+            for ev in reversed(recent_events):
+                ts = ev.get("timestamp", "")
+                ev_type = ev.get("type", "EVENT")
+                details = ev.get("details", "")
+                st.markdown(f"- **`[{ev_type}]`** `{ts}` — {details}")
+        else:
+            st.info("Sin eventos registrados aún en PostgreSQL / Redis.")
+    else:
+        st.warning("ContextManager no disponible en este entorno.")
+
+with st.expander("🩺 Telemetría y Salud del Plano de Gobernanza (SOC v5.1)"):
     if auto_runner is not None and getattr(auto_runner, "governance", None) is not None:
         chain_ok, chain_msg = auto_runner.governance.verify_audit_chain()
         col_h1, col_h2, col_h3 = st.columns(3)
@@ -422,6 +543,9 @@ with st.expander("🩺 Telemetría y Salud del Plano de Gobernanza (SOC v5.0)"):
         with col_h2:
             st.metric("Cadena Auditoría SHA-256", "Íntegra" if chain_ok else "Comprometida")
             st.caption(chain_msg)
+            if shared_persistent_store is not None:
+                st.caption("Persistencia Cloud (Postgres / Redis):")
+                st.json(shared_persistent_store.health_check())
         with col_h3:
             stop_obj = auto_runner.governance.emergency_stop
             stop_status = stop_obj.status() if hasattr(stop_obj, "status") else {"halted": bool(getattr(stop_obj, "halted", False))}
@@ -438,4 +562,4 @@ with st.expander("🩺 Telemetría y Salud del Plano de Gobernanza (SOC v5.0)"):
     else:
         st.info("Plano de gobernanza en espera de inicialización limpia del núcleo.")
 
-st.markdown(f"🧬 *ATOMUM Autonomous SOC v5.0 | Motor Activo: {active_mode}*")
+st.markdown(f"🧬 *ATOMUM Autonomous SOC v5.1 | Motor Activo: {active_mode}*")
