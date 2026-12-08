@@ -23,6 +23,11 @@ from core.http_client import AsyncHttpClient
 from core.logger import get_logger
 
 try:
+    from core.guardrails import PromptInjectionGuard
+except ImportError:
+    PromptInjectionGuard = None  # type: ignore[assignment]
+
+try:
     from core.governance import (
         ActionImpact,
         AuditFindingEnvelope,
@@ -73,6 +78,37 @@ def _resolve_model_name(default: str = "gemini-2.5-flash") -> str:
         if model_val:
             return model_val
     return default
+
+
+def _get_emergency_stop_reason(governance: Optional[Any]) -> Optional[str]:
+    """Devuelve el motivo de parada si EmergencyStop está activo, o None si está operativo."""
+    if governance is None:
+        return None
+    stop_obj = getattr(governance, "emergency_stop", None)
+    if stop_obj is None:
+        return None
+    if getattr(stop_obj, "is_triggered", False):
+        halt_reason = getattr(stop_obj, "halt_reason", None)
+        if halt_reason:
+            return str(halt_reason)
+        status_map = getattr(stop_obj, "status", None)
+        if isinstance(status_map, dict) and status_map.get("reason"):
+            return str(status_map["reason"])
+        return "Parada de emergencia activa"
+    return None
+
+
+def _inspect_text_for_injection(text: str) -> str:
+    """Valida o sanea texto contra Prompt Injection usando PromptInjectionGuard."""
+    if not text or PromptInjectionGuard is None:
+        return text
+    if hasattr(PromptInjectionGuard, "sanitize_or_raise"):
+        return PromptInjectionGuard.sanitize_or_raise(text)
+    if hasattr(PromptInjectionGuard, "inspect_text"):
+        verdict = PromptInjectionGuard.inspect_text(text)
+        if isinstance(verdict, dict) and verdict.get("blocked"):
+            raise GuardrailViolation(str(verdict.get("reason") or "Inyección detectada"))
+    return text
 
 
 def _isolated_execution_worker(source_code: str, conn: Any) -> None:
@@ -140,9 +176,9 @@ class AtomumEngine:
         if not isinstance(source_code, str) or not source_code.strip():
             raise ValueError("El código fuente a ejecutar no puede estar vacío.")
 
-        if self.governance and self.governance.emergency_stop.is_triggered:
-            reason = self.governance.emergency_stop.status.get("reason") or "Parada activa"
-            raise RuntimeError(f"Ejecución bloqueada por EmergencyStop: {reason}")
+        halt_reason = _get_emergency_stop_reason(self.governance)
+        if halt_reason:
+            raise RuntimeError(f"Ejecución bloqueada por EmergencyStop: {halt_reason}")
 
         parent_conn, child_conn = multiprocessing.Pipe()
         # Forzar método 'spawn' para compatibilidad total y aislamiento limpio
@@ -157,7 +193,7 @@ class AtomumEngine:
             if parent_conn.poll(timeout):
                 status, result = parent_conn.recv()
                 process.join()
-                if self.governance:
+                if self.governance and hasattr(self.governance.emergency_stop, "record_error"):
                     self.governance.emergency_stop.record_error(is_error=(status == "ERROR"))
                 if status == "ERROR":
                     raise RuntimeError(f"Error en ejecución aislada: {result}")
@@ -165,7 +201,7 @@ class AtomumEngine:
 
             process.terminate()
             process.join()
-            if self.governance:
+            if self.governance and hasattr(self.governance.emergency_stop, "record_error"):
                 self.governance.emergency_stop.record_error(is_error=True)
             raise TimeoutError("La ejecución excedió el tiempo límite permitido.")
         finally:
@@ -181,21 +217,20 @@ class AtomumEngine:
         cleaned_instruction = instruction.strip()
         log.info(f"Procesando directiva: '{cleaned_instruction}'")
 
-        if self.governance and self.governance.emergency_stop.is_triggered:
-            reason = self.governance.emergency_stop.status.get("reason") or "Parada activa"
-            return f"Ejecución detenida por EmergencyStop: {reason}"
+        halt_reason = _get_emergency_stop_reason(self.governance)
+        if halt_reason:
+            return f"Ejecución detenida por EmergencyStop: {halt_reason}"
 
-        if self.governance:
-            injection_hit = self.governance.emergency_stop.inspect_text_for_injection(
-                cleaned_instruction
-            )
-            if injection_hit:
-                return f"Ejecución detenida por señal de inyección/override: {injection_hit}"
+        try:
+            cleaned_instruction = _inspect_text_for_injection(cleaned_instruction)
+        except GuardrailViolation as inj_err:
+            return f"Ejecución detenida por señal de inyección/override: {inj_err}"
 
+        if self.governance and hasattr(self.governance.emergency_stop, "record_step"):
             self.governance.emergency_stop.record_step()
-            if self.governance.emergency_stop.is_triggered:
-                reason = self.governance.emergency_stop.status.get("reason") or "Límite excedido"
-                return f"Ejecución detenida por EmergencyStop: {reason}"
+            halt_after_step = _get_emergency_stop_reason(self.governance)
+            if halt_after_step:
+                return f"Ejecución detenida por EmergencyStop: {halt_after_step}"
 
         if not self.guardrails.validate_action(cleaned_instruction):
             return "Ejecución denegada por los guardarraíses de seguridad."
@@ -218,11 +253,11 @@ class AtomumEngine:
                         ),
                     )
 
-                if self.governance:
+                if self.governance and hasattr(self.governance.emergency_stop, "record_error"):
                     self.governance.emergency_stop.record_error(is_error=False)
                 return (response.text or "").strip()
             except Exception as exc:
-                if self.governance:
+                if self.governance and hasattr(self.governance.emergency_stop, "record_error"):
                     self.governance.emergency_stop.record_error(is_error=True)
                 log.error(f"Fallo en la llamada al SDK de Gemini: {exc}")
                 return f"Fallo en la llamada al SDK de Gemini: {exc}"
@@ -242,6 +277,8 @@ class AtomumEngine:
         risk_priority: str = "info",
     ) -> Optional[Any]:
         """Construye un sobre auditable separando evidencia técnica observada de triaje LLM."""
+        safe_excerpt = _inspect_text_for_injection(raw_excerpt) if raw_excerpt else raw_excerpt
+
         if not _HAS_GOVERNANCE:
             return {
                 "scope_verified": scope_verified,
@@ -251,13 +288,10 @@ class AtomumEngine:
                     "port": port,
                     "protocol": protocol,
                     "observed_data": observed_data,
-                    "raw_excerpt": raw_excerpt,
+                    "raw_excerpt": safe_excerpt,
                 },
                 "llm_triage": None,
             }
-
-        if raw_excerpt and self.governance:
-            self.governance.emergency_stop.inspect_text_for_injection(raw_excerpt)
 
         evidence = ValidatedEvidence(
             source_tool=source_tool,
@@ -265,7 +299,7 @@ class AtomumEngine:
             port=port,
             protocol=protocol,
             observed_data=observed_data,
-            raw_excerpt=raw_excerpt,
+            raw_excerpt=safe_excerpt,
         )
 
         triage: Optional[LLMTriage] = None
@@ -281,8 +315,8 @@ class AtomumEngine:
                 summary=triage_summary,
                 rationale="Hipótesis generada a partir de evidencia observada; verificar en contexto.",
                 recommended_next_step="Validar hallazgo y correlacionar con base CPE/CBOM.",
+                risk_priority=norm_prio,  # type: ignore[arg-type]
             )
-            triage.risk_priority = norm_prio  # type: ignore[assignment]
 
         return AuditFindingEnvelope(
             scope_verified=scope_verified,
