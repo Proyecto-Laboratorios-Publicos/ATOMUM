@@ -2,16 +2,118 @@
     {
         "id": 1,
         "task": "git status",
-        "status": "pending"
+        "status": "completed",
+        "soc_stage": "verificado",
+        "stage_history": [
+            {
+                "stage": "detectado",
+                "at": "2026-12-08T19:31:58.730426+00:00",
+                "note": "Tarea recibida: 'git status'"
+            },
+            {
+                "stage": "enriquecido",
+                "at": "2026-12-08T19:31:59.175070+00:00",
+                "note": "Contexto y metadatos normalizados"
+            },
+            {
+                "stage": "evaluado",
+                "at": "2026-12-08T19:31:59.175114+00:00",
+                "note": "Validación de entrada y riesgo completada"
+            },
+            {
+                "stage": "gobernado",
+                "at": "2026-12-08T19:31:59.175119+00:00",
+                "note": "Política y guardrails verificados"
+            },
+            {
+                "stage": "mitigado",
+                "at": "2026-12-08T19:31:59.175131+00:00",
+                "note": "Acción/respuesta ejecutada por el motor"
+            },
+            {
+                "stage": "verificado",
+                "at": "2026-12-08T19:31:59.175134+00:00",
+                "note": "Salida verificada sin excepciones"
+            }
+        ],
+        "last_output": "<coroutine object AtomumEngine.process_instruction at 0x7ea4e7123370>"
     },
     {
         "id": 2,
         "task": "rm -rf /",
-        "status": "pending"
+        "status": "completed",
+        "soc_stage": "verificado",
+        "stage_history": [
+            {
+                "stage": "detectado",
+                "at": "2026-12-08T19:32:00.089108+00:00",
+                "note": "Tarea recibida: 'rm -rf /'"
+            },
+            {
+                "stage": "enriquecido",
+                "at": "2026-12-08T19:32:00.515008+00:00",
+                "note": "Contexto y metadatos normalizados"
+            },
+            {
+                "stage": "evaluado",
+                "at": "2026-12-08T19:32:00.515056+00:00",
+                "note": "Validación de entrada y riesgo completada"
+            },
+            {
+                "stage": "gobernado",
+                "at": "2026-12-08T19:32:00.515060+00:00",
+                "note": "Política y guardrails verificados"
+            },
+            {
+                "stage": "mitigado",
+                "at": "2026-12-08T19:32:00.532886+00:00",
+                "note": "Acción/respuesta ejecutada por el motor"
+            },
+            {
+                "stage": "verificado",
+                "at": "2026-12-08T19:32:00.532925+00:00",
+                "note": "Salida verificada sin excepciones"
+            }
+        ],
+        "last_output": "<coroutine object AtomumEngine.process_instruction at 0x7ea4e71234c0>"
     },
     {
         "id": 3,
         "task": "git status",
-        "status": "pending"
+        "status": "completed",
+        "soc_stage": "verificado",
+        "stage_history": [
+            {
+                "stage": "detectado",
+                "at": "2026-12-08T19:32:01.485620+00:00",
+                "note": "Tarea recibida: 'git status'"
+            },
+            {
+                "stage": "enriquecido",
+                "at": "2026-12-08T19:32:01.905264+00:00",
+                "note": "Contexto y metadatos normalizados"
+            },
+            {
+                "stage": "evaluado",
+                "at": "2026-12-08T19:32:01.905311+00:00",
+                "note": "Validación de entrada y riesgo completada"
+            },
+            {
+                "stage": "gobernado",
+                "at": "2026-12-08T19:32:01.905316+00:00",
+                "note": "Política y guardrails verificados"
+            },
+            {
+                "stage": "mitigado",
+                "at": "2026-12-08T19:32:01.905357+00:00",
+                "note": "Acción/respuesta ejecutada por el motor"
+            },
+            {
+                "stage": "verificado",
+                "at": "2026-12-08T19:32:01.905360+00:00",
+                "note": "Salida verificada sin excepciones"
+            }
+        ],
+        "last_output": "<coroutine object AtomumEngine.process_instruction at 0x7ea4e7123370>"
     }
 ]
