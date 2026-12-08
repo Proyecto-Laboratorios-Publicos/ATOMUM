@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import base64
 import os
-from typing import Any, Dict, Optional
+import re
+from typing import Any, Dict, List, Optional
 
 import git
 
@@ -13,14 +14,29 @@ try:
 except Exception:
     settings = None  # type: ignore[assignment]
 
+_INVALID_BRANCH_RE = re.compile(r"[\s~^:?*\[\\]|\.\.")
+
+
+def _is_valid_proposal_branch(branch_name: str) -> bool:
+    cleaned = (branch_name or "").strip()
+    if not cleaned or cleaned in ("main", "master"):
+        return False
+    if cleaned.startswith(("/", "-")) or cleaned.endswith(("/", ".")):
+        return False
+    return not _INVALID_BRANCH_RE.search(cleaned)
+
 
 class GitOperations:
+    """Operaciones de Git y GitHub REST API con guardarraíles de rama."""
+
     def __init__(self, repo_path: str = ".") -> None:
         self.repo_path = repo_path
         self.web = WebTools()
         self.last_error: str = ""
         try:
-            self.repo: Optional[git.Repo] = git.Repo(self.repo_path, search_parent_directories=True)
+            self.repo: Optional[git.Repo] = git.Repo(
+                self.repo_path, search_parent_directories=True
+            )
             print("🦾 [Skills: Git] Repositorio vinculado y listo para operaciones avanzadas.")
         except Exception as e:
             self.last_error = f"No se pudo inicializar el repositorio en '{repo_path}': {e}"
@@ -31,10 +47,21 @@ class GitOperations:
         settings_token = ""
         if settings is not None and getattr(settings, "GH_TOKEN", None):
             try:
-                settings_token = settings.GH_TOKEN.get_secret_value() or ""
+                raw_val = settings.GH_TOKEN
+                settings_token = (
+                    raw_val.get_secret_value()
+                    if hasattr(raw_val, "get_secret_value")
+                    else str(raw_val or "")
+                )
             except Exception:
                 settings_token = ""
-        return (token or os.getenv("GH_TOKEN") or settings_token or "").strip()
+        return (
+            token
+            or os.getenv("GH_TOKEN")
+            or os.getenv("GITHUB_TOKEN")
+            or settings_token
+            or ""
+        ).strip()
 
     def _ensure_git_identity(self) -> None:
         if not self.repo:
@@ -57,7 +84,7 @@ class GitOperations:
         if not self.repo:
             return "Repositorio no disponible."
         try:
-            unstaged_files = [item.a_path for item in self.repo.index.diff(None)]
+            unstaged_files = [item.a_path for item in self.repo.index.diff(None) if item.a_path]
             untracked_files = list(self.repo.untracked_files)
             try:
                 active_branch = self.repo.active_branch.name
@@ -73,14 +100,29 @@ class GitOperations:
         except Exception as e:
             return f"❌ Error obteniendo estado de Git: {e}"
 
+    def checkout_branch(self, branch_name: str) -> bool:
+        """Cambia de forma segura a una rama existente en el repositorio."""
+        if not self.repo or not branch_name:
+            return False
+        try:
+            if branch_name in self.repo.heads:
+                self.repo.heads[branch_name].checkout()
+            else:
+                self.repo.git.checkout(branch_name)
+            self.last_error = ""
+            return True
+        except Exception as e:
+            self.last_error = f"No se pudo cambiar a la rama '{branch_name}': {e}"
+            return False
+
     def create_proposal_branch(self, branch_name: str, base_branch: str = "main") -> bool:
         """Crea y cambia a una rama aislada de propuesta (nunca opera directo sobre main)."""
         if not self.repo:
             self.last_error = "Repositorio Git no inicializado."
             return False
-        if branch_name in ("main", "master"):
-            self.last_error = "Prohibido usar 'main' o 'master' como rama de propuesta."
-            print("🛡️ [Skills: Guardrail] Prohibido usar 'main' o 'master' como rama de propuesta.")
+        if not _is_valid_proposal_branch(branch_name):
+            self.last_error = f"Nombre de rama de propuesta inválido o prohibido: '{branch_name}'."
+            print(f"🛡️ [Skills: Guardrail] {self.last_error}")
             return False
         try:
             if branch_name in self.repo.heads:
@@ -102,6 +144,10 @@ class GitOperations:
             self.last_error = "Repositorio no disponible para commit."
             print(f"❌ [Skills: Git Error] {self.last_error}")
             return False
+        if not (message or "").strip():
+            self.last_error = "El mensaje de commit no puede estar vacío."
+            print(f"❌ [Skills: Git Error] {self.last_error}")
+            return False
         try:
             try:
                 current_branch = self.repo.active_branch.name
@@ -120,14 +166,42 @@ class GitOperations:
                 print(f"ℹ️ [Skills: Git] {self.last_error}")
                 return False
 
-            self.repo.index.commit(message)
+            self.repo.index.commit(message.strip())
             self.last_error = ""
-            print(f"✅ [Skills: Git] Commit realizado con éxito en '{current_branch}': '{message}'")
+            print(f"✅ [Skills: Git] Commit realizado con éxito en '{current_branch}': '{message.strip()}'")
             return True
         except Exception as e:
             self.last_error = f"No se pudo realizar el commit: {e}"
             print(f"❌ [Skills: Git Error] {self.last_error}")
             return False
+
+    def _collect_changed_files(self, base_branch: str = "main") -> List[str]:
+        """Recolecta rutas relativas modificadas respecto a base_branch, working tree o sin rastrear."""
+        if not self.repo:
+            return []
+        collected: List[str] = []
+
+        try:
+            diff_output = self.repo.git.diff("--name-only", f"{base_branch}..HEAD")
+            for line in diff_output.splitlines():
+                rel = line.strip()
+                if rel and rel not in collected:
+                    collected.append(rel)
+        except Exception:
+            pass
+
+        try:
+            for item in self.repo.index.diff(None):
+                if item.a_path and item.a_path not in collected:
+                    collected.append(item.a_path)
+        except Exception:
+            pass
+
+        for untracked in self.repo.untracked_files:
+            if untracked and untracked not in collected:
+                collected.append(untracked)
+
+        return collected
 
     def push_branch_via_api(
         self,
@@ -136,9 +210,9 @@ class GitOperations:
         base_branch: str = "main",
         token: Optional[str] = None,
     ) -> bool:
-        """Crea la rama remota si no existe y publica el contenido del archivo modificado vía GitHub API."""
+        """Crea la rama remota si no existe y publica el contenido de los archivos modificados vía GitHub API."""
         gh_token = self._get_token(token)
-        if not gh_token or not self.repo:
+        if not gh_token or not self.repo or not _is_valid_proposal_branch(branch_name):
             return False
 
         headers = {
@@ -147,15 +221,9 @@ class GitOperations:
             "X-GitHub-Api-Version": "2022-11-28",
         }
         try:
-            changed_files = []
-            try:
-                diffs = self.repo.head.commit.diff(None)
-                changed_files = [d.a_path for d in diffs if d.a_path]
-            except Exception:
-                pass
+            changed_files = self._collect_changed_files(base_branch=base_branch)
             if not changed_files:
-                changed_files = list(self.repo.untracked_files)
-            if not changed_files:
+                self.last_error = "No se detectaron archivos modificados para publicar vía API."
                 return False
 
             ref_resp = self.web.get_url_json(
@@ -181,8 +249,10 @@ class GitOperations:
                 if create_ref.get("status") != "ok":
                     return False
 
+            published_any = False
+            work_dir = self.repo.working_tree_dir or self.repo_path
             for rel_path in changed_files:
-                full_path = os.path.join(self.repo.working_tree_dir or self.repo_path, rel_path)
+                full_path = os.path.join(work_dir, rel_path)
                 if not os.path.isfile(full_path):
                     continue
                 with open(full_path, "rb") as fh:
@@ -210,6 +280,10 @@ class GitOperations:
                 if put_res.get("status") != "ok":
                     self.last_error = f"API GitHub rechazó publicar '{rel_path}': {put_res}"
                     return False
+                published_any = True
+
+            if not published_any:
+                return False
 
             self.last_error = ""
             print(f"🌐 [Skills: Git] Rama '{branch_name}' publicada vía GitHub Contents API.")
@@ -220,14 +294,16 @@ class GitOperations:
 
     def push_branch(self, branch_name: str, token: Optional[str] = None) -> bool:
         """Sube la rama de propuesta al remoto origin autenticando mediante GH_TOKEN."""
-        if not self.repo or branch_name in ("main", "master"):
+        if not self.repo or not _is_valid_proposal_branch(branch_name):
             return False
         gh_token = self._get_token(token)
         try:
             origin = self.repo.remote(name="origin")
             original_url = origin.url
             if gh_token and original_url.startswith("https://") and "@" not in original_url:
-                auth_url = original_url.replace("https://", f"https://x-access-token:{gh_token}@", 1)
+                auth_url = original_url.replace(
+                    "https://", f"https://x-access-token:{gh_token}@", 1
+                )
                 origin.set_url(auth_url)
                 try:
                     origin.push(refspec=f"{branch_name}:{branch_name}")
@@ -265,8 +341,9 @@ class GitOperations:
         headers = {
             "Authorization": f"Bearer {gh_token}",
             "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
         }
-        clean_head = head_branch.split(":", 1)[-1]
+        clean_head = head_branch.split(":", 1)[-1].strip()
         payload = {
             "title": title,
             "body": body,
@@ -275,9 +352,10 @@ class GitOperations:
         }
         res = self.web.post_url_json(api_url, payload=payload, headers=headers)
         if res.get("status") == "ok":
-            pr_url = res["data"].get("html_url", "")
+            data = res.get("data") if isinstance(res.get("data"), dict) else {}
+            pr_url = data.get("html_url", "")
             print(f"🎉 [Skills: Git] Pull Request creado: {pr_url}")
-            return {"status": "ok", "pr_url": pr_url, "number": res["data"].get("number")}
+            return {"status": "ok", "pr_url": pr_url, "number": data.get("number")}
         return res
 
     def get_latest_log(self, max_count: int = 1) -> Any:
@@ -285,7 +363,8 @@ class GitOperations:
         if not self.repo:
             return "Repositorio no disponible."
         try:
-            commits = list(self.repo.iter_commits(max_count=max_count))
+            safe_count = max(1, int(max_count))
+            commits = list(self.repo.iter_commits(max_count=safe_count))
             return [
                 {"sha": c.hexsha[:7], "message": c.message.strip(), "author": str(c.author)}
                 for c in commits
