@@ -13,6 +13,7 @@ __all__ = ["DataTools"]
 
 logger = logging.getLogger("atomum.skills.data")
 DEFAULT_MAX_JSON_BYTES = 5 * 1024 * 1024  # 5 MB
+DEFAULT_METRICS_DECIMALS = 6
 
 
 def _safe_finite_float(value: Any) -> Optional[float]:
@@ -34,11 +35,28 @@ def _safe_finite_float(value: Any) -> Optional[float]:
     return numeric if math.isfinite(numeric) else None
 
 
+def _percentile_linear(sorted_values: List[float], pct: float) -> float:
+    """Calcula un percentil [0, 100] con interpolación lineal sobre una lista ya ordenada."""
+    n = len(sorted_values)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return sorted_values[0]
+    clamped = max(0.0, min(100.0, float(pct)))
+    pos = (clamped / 100.0) * (n - 1)
+    lower = math.floor(pos)
+    upper = math.ceil(pos)
+    if lower == upper:
+        return sorted_values[lower]
+    weight = pos - lower
+    return sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight
+
+
 class DataTools:
     """Herramientas de procesamiento de datos para ATOMUM v5.0.
 
     Encapsula lectura segura de archivos JSON y generación de resúmenes
-    de métricas/eventos manteniendo 100% de retrocompatibilidad y cumplimiento
+    de métricas/eventos con agregación numérica estable y cumplimiento
     con SafeASTVisitor (sin importaciones restringidas como ``os``).
     """
 
@@ -79,6 +97,12 @@ class DataTools:
             Optional[Dict[str, Any]]: Un diccionario con el contenido del JSON si la operación tiene éxito
             y la raíz es un objeto JSON, o ``None`` en caso de error.
         """
+        if not str(file_path).strip():
+            msg = "❌ [Skills: Data Error] La ruta del archivo JSON está vacía."
+            print(msg)
+            logger.warning(msg)
+            return None
+
         path: Path = Path(file_path)
 
         if not path.is_file():
@@ -131,18 +155,34 @@ class DataTools:
 
         return None
 
-    def summarize_metrics(self, data_list: Optional[Iterable[Any]]) -> Dict[str, Any]:
-        """Genera un resumen de una secuencia de eventos o métricas.
+    def summarize_metrics(
+        self,
+        data_list: Optional[Iterable[Any]],
+        *,
+        decimals: int = DEFAULT_METRICS_DECIMALS,
+    ) -> Dict[str, Any]:
+        """Genera un resumen estadístico estable de una secuencia de eventos o métricas.
+
+        Utiliza acumulación de una pasada (Welford) para media y dispersión, junto con
+        percentiles (p50, p95) y métricas robustas frente a valores atípicos (IQR, MAD).
 
         Args:
-            data_list (Optional[Iterable[Any]]): Lista o iterable de elementos (diccionarios, números, etc.).
+            data_list (Optional[Iterable[Any]]): Lista o iterable de elementos.
+            decimals (int): Cantidad de decimales para redondear métricas flotantes.
 
         Returns:
-            Dict[str, Any]: Un diccionario con ``total_records``, ``sample_records`` y
-            ``numeric_stats`` / ``status_counts`` cuando correspondan.
+            Dict[str, Any]: Diccionario con ``total_records``, ``sample_records`` y,
+            cuando aplique, ``numeric_stats`` y ``status_counts``.
         """
+        safe_decimals = max(0, min(12, int(decimals))) if not isinstance(decimals, bool) else DEFAULT_METRICS_DECIMALS
         items: List[Any] = list(data_list) if data_list is not None else []
         total_items: int = len(items)
+
+        w_count = 0
+        w_mean = 0.0
+        w_m2 = 0.0
+        w_min: Optional[float] = None
+        w_max: Optional[float] = None
         numeric_values: List[float] = []
         status_counts: Dict[str, int] = {}
 
@@ -150,6 +190,13 @@ class DataTools:
             numeric = _safe_finite_float(item)
             if numeric is not None:
                 numeric_values.append(numeric)
+                w_count += 1
+                delta = numeric - w_mean
+                w_mean += delta / w_count
+                delta2 = numeric - w_mean
+                w_m2 += delta * delta2
+                w_min = numeric if w_min is None or numeric < w_min else w_min
+                w_max = numeric if w_max is None or numeric > w_max else w_max
 
             if isinstance(item, dict):
                 raw_status = item.get("status") or item.get("severity")
@@ -162,12 +209,31 @@ class DataTools:
             "total_records": total_items,
             "sample_records": items[:3] if total_items > 0 else [],
         }
-        if numeric_values:
+
+        if w_count > 0 and w_min is not None and w_max is not None:
+            variance = w_m2 / w_count
+            std_dev = math.sqrt(max(0.0, variance))
+            sorted_vals = sorted(numeric_values)
+            p50 = _percentile_linear(sorted_vals, 50.0)
+            p95 = _percentile_linear(sorted_vals, 95.0)
+            q25 = _percentile_linear(sorted_vals, 25.0)
+            q75 = _percentile_linear(sorted_vals, 75.0)
+            iqr = q75 - q25
+            abs_devs = sorted(abs(v - p50) for v in sorted_vals)
+            mad = _percentile_linear(abs_devs, 50.0)
+
             summary["numeric_stats"] = {
-                "min": min(numeric_values),
-                "max": max(numeric_values),
-                "avg": round(sum(numeric_values) / len(numeric_values), 4),
+                "count": w_count,
+                "min": round(w_min, safe_decimals),
+                "max": round(w_max, safe_decimals),
+                "avg": round(w_mean, safe_decimals),
+                "std": round(std_dev, safe_decimals),
+                "p50": round(p50, safe_decimals),
+                "p95": round(p95, safe_decimals),
+                "iqr": round(iqr, safe_decimals),
+                "mad": round(mad, safe_decimals),
             }
+
         if status_counts:
             summary["status_counts"] = status_counts
 
