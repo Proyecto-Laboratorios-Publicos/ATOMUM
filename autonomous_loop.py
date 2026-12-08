@@ -1,19 +1,23 @@
 """
 autonomous_loop.py
 ------------------
-Bucle autónomo v5.0 (Totem Engine) para ATOMUM con máquina de estados SOC,
-verificación de guardrails/Prompt Injection, control de parada y guardado atómico.
+Bucle autónomo v5.1 (Totem Engine) para ATOMUM con máquina de estados SOC,
+verificación de guardrails/Prompt Injection, control de parada, resolución
+segura de corrutinas del motor y guardado atómico.
 """
 
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from enum import Enum
+import inspect
 import json
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Coroutine, Dict, List, Optional
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
@@ -41,6 +45,29 @@ class SOCIncidentStage(str, Enum):
 
 def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _run_coro_sync(coro: Coroutine[Any, Any, Any]) -> Any:
+    """Ejecuta una corrutina de forma síncrona incluso si ya existe un event loop activo."""
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+
+    if running_loop is None:
+        return asyncio.run(coro)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(asyncio.run, coro)
+        return future.result()
+
+
+def _resolve_instruction(engine: Any, task_desc: str) -> Any:
+    """Invoca process_instruction soportando tanto implementaciones async como sync."""
+    result = engine.process_instruction(task_desc)
+    if inspect.isawaitable(result):
+        return _run_coro_sync(result)
+    return result
 
 
 def add_dynamic_task(tasks: List[Dict[str, Any]], new_task_desc: str) -> Dict[str, Any]:
@@ -104,7 +131,7 @@ def run_autonomous_cycle(
     max_cycles: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     print("=" * 60)
-    print("🔄 INICIANDO BUCLE AUTÓNOMO BLINDADO v5.0 (Totem Engine)")
+    print("🔄 INICIANDO BUCLE AUTÓNOMO BLINDADO v5.1 (Totem Engine)")
     print("=" * 60)
 
     memory = ContextManager()
@@ -159,7 +186,7 @@ def run_autonomous_cycle(
             _advance_stage(item, SOCIncidentStage.EVALUADO, "Validación de entrada y riesgo completada")
             _advance_stage(item, SOCIncidentStage.GOBERNADO, "Política y guardrails verificados")
 
-            response_output = engine.process_instruction(task_desc)
+            response_output = _resolve_instruction(engine, task_desc)
             output_str = str(response_output or "")
 
             lowered = output_str.lower()
@@ -213,7 +240,7 @@ def run_autonomous_cycle(
     try:
         _atomic_write_json(tasks_file, task_queue)
         print("\n" + "=" * 60)
-        print("🏁 BUCLE AUTÓNOMO v5.0 COMPLETADO. Memoria y estados sincronizados.")
+        print("🏁 BUCLE AUTÓNOMO v5.1 COMPLETADO. Memoria y estados sincronizados.")
         print("=" * 60)
     except Exception as e:
         print(f"❌ [Error] No se pudo guardar la cola de tareas actualizada: {e}")
