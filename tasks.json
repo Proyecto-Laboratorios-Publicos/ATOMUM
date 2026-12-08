@@ -8,17 +8,49 @@
         "target": "localhost",
         "requirements_file": "requirements.txt",
         "task": "Analizar dependencias en requirements.txt mediante CBOM y correlacionar riesgos CVE/CPE conocidos para ATOMUM.",
-        "status": "pending",
-        "soc_stage": "detectado",
+        "status": "completed",
+        "soc_stage": "verificado",
         "stage_history": [
             {
                 "stage": "detectado",
                 "at": "2026-12-08T21:47:00+00:00",
                 "note": "Misión de auditoría CBOM lista para ejecución"
+            },
+            {
+                "stage": "detectado",
+                "at": "2026-12-08T22:17:22.278439+00:00",
+                "note": "Tarea recibida para threat_intel: 'Analizar dependencias en requirements.txt mediante CBOM y correlacionar riesgos CVE/CPE conocidos para ATOMUM.'"
+            },
+            {
+                "stage": "enriquecido",
+                "at": "2026-12-08T22:17:23.144818+00:00",
+                "note": "Asignado a agente 'threat_intel'"
+            },
+            {
+                "stage": "evaluado",
+                "at": "2026-12-08T22:17:23.144877+00:00",
+                "note": "Validación de entrada y riesgo completada"
+            },
+            {
+                "stage": "gobernado",
+                "at": "2026-12-08T22:17:23.144882+00:00",
+                "note": "Política y guardrails verificados"
+            },
+            {
+                "stage": "mitigado",
+                "at": "2026-12-08T22:17:23.146119+00:00",
+                "note": "Ejecutado vía security.cve_cbom"
+            },
+            {
+                "stage": "verificado",
+                "at": "2026-12-08T22:17:23.146126+00:00",
+                "note": "Evidencia sellada SHA-256: 7f2d87348b840280..."
             }
         ],
-        "evidence_sha256": null,
-        "last_output": null
+        "evidence_sha256": "7f2d87348b84028021df24dd7da497f01382705e9c283965827efa88563e279a",
+        "last_output": "{\"requirements_file\": \"requirements.txt\", \"packages_inspected\": 18, \"matched_packages_count\": 0, \"correlated_cves\": [], \"matches\": {}}",
+        "output_sha256": "0225f258f5772aa28460a27b2ac90019ef55c40933850ab0010c2ce018d6a5e6",
+        "source_tool": "security.cve_cbom"
     },
     {
         "id": 2,
@@ -33,17 +65,49 @@
             8501
         ],
         "task": "Ejecutar reconocimiento pasivo y verificación de puertos autorizados en 127.0.0.1 (80, 443, 8501) bajo política ScopeGuard.",
-        "status": "pending",
-        "soc_stage": "detectado",
+        "status": "completed",
+        "soc_stage": "verificado",
         "stage_history": [
             {
                 "stage": "detectado",
                 "at": "2026-12-08T21:47:00+00:00",
                 "note": "Misión de reconocimiento pasivo en loopback lista para ejecución"
+            },
+            {
+                "stage": "detectado",
+                "at": "2026-12-08T22:17:24.450952+00:00",
+                "note": "Tarea recibida para recon: 'Ejecutar reconocimiento pasivo y verificación de puertos autorizados en 127.0.0.1 (80, 443, 8501) bajo política ScopeGuard.'"
+            },
+            {
+                "stage": "enriquecido",
+                "at": "2026-12-08T22:17:25.247272+00:00",
+                "note": "Asignado a agente 'recon'"
+            },
+            {
+                "stage": "evaluado",
+                "at": "2026-12-08T22:17:25.247335+00:00",
+                "note": "Validación de entrada y riesgo completada"
+            },
+            {
+                "stage": "gobernado",
+                "at": "2026-12-08T22:17:25.247341+00:00",
+                "note": "Política y guardrails verificados"
+            },
+            {
+                "stage": "mitigado",
+                "at": "2026-12-08T22:17:25.274521+00:00",
+                "note": "Ejecutado vía security.port_scanner"
+            },
+            {
+                "stage": "verificado",
+                "at": "2026-12-08T22:17:25.274527+00:00",
+                "note": "Evidencia sellada SHA-256: 7a7c43430b034d91..."
             }
         ],
-        "evidence_sha256": null,
-        "last_output": null
+        "evidence_sha256": "7a7c43430b034d9158f5c995618e1cb4f48c66027dbea7ed30a6a81ba0d31091",
+        "last_output": "{\"host\": \"127.0.0.1\", \"total_scanned\": 3, \"scope_verified\": true, \"confirmed_open\": [], \"filtered_or_ambiguous_count\": 0, \"closed_count\": 3, \"edge_anomaly_detected\": false, \"anomaly_reason\": null}",
+        "output_sha256": "a045cb881b351ff206eeaaccec24a647e01e9a48c140a28a93d71b4efa053403",
+        "source_tool": "security.port_scanner"
     },
     {
         "id": 3,
@@ -53,17 +117,38 @@
         "impact": "read_only",
         "target": "localhost",
         "task": "Auditar políticas de gobernanza, guardrails contra Prompt Injection y estado de EmergencyStop en ATOMUM v5.3.",
-        "status": "pending",
-        "soc_stage": "detectado",
+        "status": "failed",
+        "soc_stage": "gobernado",
         "stage_history": [
             {
                 "stage": "detectado",
                 "at": "2026-12-08T21:47:00+00:00",
                 "note": "Misión de revisión de gobernanza y guardrails lista para ejecución"
+            },
+            {
+                "stage": "detectado",
+                "at": "2026-12-08T22:17:26.555871+00:00",
+                "note": "Tarea recibida para mitigation: 'Auditar políticas de gobernanza, guardrails contra Prompt Injection y estado de EmergencyStop en ATOMUM v5.3.'"
+            },
+            {
+                "stage": "enriquecido",
+                "at": "2026-12-08T22:17:27.344400+00:00",
+                "note": "Asignado a agente 'mitigation'"
+            },
+            {
+                "stage": "evaluado",
+                "at": "2026-12-08T22:17:27.344459+00:00",
+                "note": "Validación de entrada y riesgo completada"
+            },
+            {
+                "stage": "gobernado",
+                "at": "2026-12-08T22:17:27.344465+00:00",
+                "note": "Política y guardrails verificados"
             }
         ],
         "evidence_sha256": null,
-        "last_output": null
+        "last_output": null,
+        "error": "'EmergencyStop' object has no attribute 'inspect_text_for_injection'"
     },
     {
         "id": 4,
@@ -73,16 +158,37 @@
         "impact": "read_only",
         "target": "localhost",
         "task": "Verificar estado de integridad del repositorio y sintetizar hallazgos del ciclo SOC actual.",
-        "status": "pending",
-        "soc_stage": "detectado",
+        "status": "failed",
+        "soc_stage": "gobernado",
         "stage_history": [
             {
                 "stage": "detectado",
                 "at": "2026-12-08T21:47:00+00:00",
                 "note": "Misión cognitiva de síntesis y trazabilidad lista para ejecución"
+            },
+            {
+                "stage": "detectado",
+                "at": "2026-12-08T22:17:28.663274+00:00",
+                "note": "Tarea recibida para cognitive: 'Verificar estado de integridad del repositorio y sintetizar hallazgos del ciclo SOC actual.'"
+            },
+            {
+                "stage": "enriquecido",
+                "at": "2026-12-08T22:17:29.473249+00:00",
+                "note": "Asignado a agente 'cognitive'"
+            },
+            {
+                "stage": "evaluado",
+                "at": "2026-12-08T22:17:29.473305+00:00",
+                "note": "Validación de entrada y riesgo completada"
+            },
+            {
+                "stage": "gobernado",
+                "at": "2026-12-08T22:17:29.473311+00:00",
+                "note": "Política y guardrails verificados"
             }
         ],
         "evidence_sha256": null,
-        "last_output": null
+        "last_output": null,
+        "error": "'EmergencyStop' object has no attribute 'inspect_text_for_injection'"
     }
 ]
