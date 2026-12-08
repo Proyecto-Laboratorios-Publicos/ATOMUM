@@ -1,5 +1,4 @@
-"""
-core/governance.py
+"""core/governance.py
 --------------------
 Capa de gobernanza, control de alcance, parada de emergencia,
 aprobación humana y registro de auditoría inmutable con cadena SHA-256 para ATOMUM v5.0.
@@ -12,6 +11,7 @@ from enum import Enum
 import hashlib
 import ipaddress
 import json
+from pathlib import PurePosixPath
 import threading
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -61,6 +61,16 @@ class ScopePolicy(BaseModel):
     allowed_domains: list[str] = Field(default_factory=list)
     allowed_cidrs: list[str] = Field(default_factory=list)
     allowed_ports: list[int] = Field(default_factory=lambda: [80, 443, 8080, 8443])
+    allowed_repo_paths: list[str] = Field(
+        default_factory=lambda: [
+            "skills/",
+            "core/",
+            "atomum/",
+            "autonomous_loop/",
+            "utils/",
+            "tests/",
+        ]
+    )
     denied_hosts: list[str] = Field(default_factory=list)
     require_human_approval_for: list[str] = Field(
         default_factory=lambda: [
@@ -193,7 +203,8 @@ class EmergencyStop:
 
     @property
     def is_triggered(self) -> bool:
-        return self.halted
+        with self._lock:
+            return self.halted
 
     def trigger(self, reason: str) -> None:
         with self._lock:
@@ -279,7 +290,7 @@ class EmergencyStop:
 
 
 class ScopeGuard:
-    """Valida hosts, direcciones IP/CIDR, repositorios y puertos contra una ScopePolicy."""
+    """Valida hosts, direcciones IP/CIDR, rutas de repositorio y puertos contra una ScopePolicy."""
 
     def __init__(self, policy: ScopePolicy) -> None:
         self.policy = policy
@@ -288,6 +299,12 @@ class ScopeGuard:
             cleaned = raw_domain.strip().lower().lstrip("*").lstrip(".")
             if cleaned:
                 self._domains.append(cleaned)
+
+        self._repo_paths: list[str] = []
+        for raw_path in policy.allowed_repo_paths:
+            cleaned_path = raw_path.strip().replace("\\", "/").lstrip("./")
+            if cleaned_path and ".." not in PurePosixPath(cleaned_path).parts:
+                self._repo_paths.append(cleaned_path)
 
         self._denied_hosts: set[str] = {
             h.strip().lower() for h in policy.denied_hosts if h.strip()
@@ -312,7 +329,39 @@ class ScopeGuard:
         except ValueError:
             return None
 
-    def _host_allowed(self, host: str) -> bool:
+    def _is_allowed_repo_path(self, candidate: str) -> bool:
+        """Verifica si el objetivo es una ruta relativa válida dentro del alcance del repositorio."""
+        raw = candidate.strip().replace("\\", "/")
+        if not raw or "://" in raw or raw.startswith("/"):
+            return False
+        if self._parse_ip(raw) is not None:
+            return False
+        if "/" not in raw and "." not in raw:
+            return False
+
+        normalized = raw.lstrip("./")
+        parts = PurePosixPath(normalized).parts
+        if not parts or ".." in parts:
+            return False
+
+        if normalized.lower() in self._denied_hosts:
+            return False
+
+        if not self._repo_paths:
+            return True
+
+        return any(
+            normalized == prefix.rstrip("/") or normalized.startswith(prefix.rstrip("/") + "/")
+            for prefix in self._repo_paths
+        )
+
+    def _host_allowed(self, host: str, *, action_type: str = "") -> bool:
+        if action_type == ActionImpact.PR_CREATION.value and self._is_allowed_repo_path(host):
+            return True
+
+        if self._is_allowed_repo_path(host) and not self._domains:
+            return True
+
         normalized_host = self._extract_hostname(host)
         if not normalized_host or normalized_host in self._denied_hosts:
             return False
@@ -346,8 +395,9 @@ class ScopeGuard:
         host: str,
         port: int | None = None,
         resolved_ips: list[str] | None = None,
+        action_type: str = "",
     ) -> tuple[bool, str]:
-        if not self._host_allowed(host):
+        if not self._host_allowed(host, action_type=action_type):
             return False, f"Objetivo '{host}' fuera de alcance o denegado"
 
         if port is not None and self.policy.allowed_ports:
@@ -558,6 +608,7 @@ class GovernanceController:
             host=effective_target,
             port=port,
             resolved_ips=resolved_ips,
+            action_type=normalized_impact or normalized_action,
         )
         if not scope_ok:
             self._record(
