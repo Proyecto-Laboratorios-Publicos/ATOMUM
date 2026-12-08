@@ -8,17 +8,38 @@
         "target": "localhost",
         "requirements_file": "requirements.txt",
         "task": "Analizar dependencias en requirements.txt mediante CBOM y correlacionar riesgos CVE/CPE conocidos para ATOMUM.",
-        "status": "pending",
-        "soc_stage": "detectado",
+        "status": "failed",
+        "soc_stage": "gobernado",
         "stage_history": [
             {
                 "stage": "detectado",
                 "at": "2026-12-08T21:35:00+00:00",
                 "note": "Misión inicial de auditoría CBOM cargada en cola operativa"
+            },
+            {
+                "stage": "detectado",
+                "at": "2026-12-08T21:37:49.608514+00:00",
+                "note": "Tarea recibida para threat_intel: 'Analizar dependencias en requirements.txt mediante CBOM y correlacionar riesgos CVE/CPE conocidos para ATOMUM.'"
+            },
+            {
+                "stage": "enriquecido",
+                "at": "2026-12-08T21:37:50.518950+00:00",
+                "note": "Asignado a agente 'threat_intel'"
+            },
+            {
+                "stage": "evaluado",
+                "at": "2026-12-08T21:37:50.519007+00:00",
+                "note": "Validación de entrada y riesgo completada"
+            },
+            {
+                "stage": "gobernado",
+                "at": "2026-12-08T21:37:50.519013+00:00",
+                "note": "Política y guardrails verificados"
             }
         ],
         "evidence_sha256": null,
-        "last_output": null
+        "last_output": null,
+        "error": "'EmergencyStop' object has no attribute 'inspect_text_for_injection'"
     },
     {
         "id": 2,
@@ -27,19 +48,44 @@
         "priority": "high",
         "impact": "passive_recon",
         "target": "127.0.0.1",
-        "ports": [80, 443, 8501],
+        "ports": [
+            80,
+            443,
+            8501
+        ],
         "task": "Ejecutar reconocimiento pasivo y verificación de puertos autorizados en 127.0.0.1 (80, 443, 8501) bajo política ScopeGuard.",
-        "status": "pending",
-        "soc_stage": "detectado",
+        "status": "failed",
+        "soc_stage": "gobernado",
         "stage_history": [
             {
                 "stage": "detectado",
                 "at": "2026-12-08T21:35:00+00:00",
                 "note": "Misión de reconocimiento acotada a loopback dentro de ScopePolicy"
+            },
+            {
+                "stage": "detectado",
+                "at": "2026-12-08T21:37:51.922054+00:00",
+                "note": "Tarea recibida para recon: 'Ejecutar reconocimiento pasivo y verificación de puertos autorizados en 127.0.0.1 (80, 443, 8501) bajo política ScopeGuard.'"
+            },
+            {
+                "stage": "enriquecido",
+                "at": "2026-12-08T21:37:52.860589+00:00",
+                "note": "Asignado a agente 'recon'"
+            },
+            {
+                "stage": "evaluado",
+                "at": "2026-12-08T21:37:52.860650+00:00",
+                "note": "Validación de entrada y riesgo completada"
+            },
+            {
+                "stage": "gobernado",
+                "at": "2026-12-08T21:37:52.860659+00:00",
+                "note": "Política y guardrails verificados"
             }
         ],
         "evidence_sha256": null,
-        "last_output": null
+        "last_output": null,
+        "error": "'EmergencyStop' object has no attribute 'inspect_text_for_injection'"
     },
     {
         "id": 3,
@@ -49,17 +95,38 @@
         "impact": "read_only",
         "target": "localhost",
         "task": "Auditar políticas de gobernanza, guardrails contra Prompt Injection y estado de EmergencyStop en ATOMUM v5.2.",
-        "status": "pending",
-        "soc_stage": "detectado",
+        "status": "failed",
+        "soc_stage": "gobernado",
         "stage_history": [
             {
                 "stage": "detectado",
                 "at": "2026-12-08T21:35:00+00:00",
                 "note": "Misión de revisión de controles preventivos y mitigación"
+            },
+            {
+                "stage": "detectado",
+                "at": "2026-12-08T21:37:54.254046+00:00",
+                "note": "Tarea recibida para mitigation: 'Auditar políticas de gobernanza, guardrails contra Prompt Injection y estado de EmergencyStop en ATOMUM v5.2.'"
+            },
+            {
+                "stage": "enriquecido",
+                "at": "2026-12-08T21:37:55.067167+00:00",
+                "note": "Asignado a agente 'mitigation'"
+            },
+            {
+                "stage": "evaluado",
+                "at": "2026-12-08T21:37:55.067223+00:00",
+                "note": "Validación de entrada y riesgo completada"
+            },
+            {
+                "stage": "gobernado",
+                "at": "2026-12-08T21:37:55.067229+00:00",
+                "note": "Política y guardrails verificados"
             }
         ],
         "evidence_sha256": null,
-        "last_output": null
+        "last_output": null,
+        "error": "'EmergencyStop' object has no attribute 'inspect_text_for_injection'"
     },
     {
         "id": 4,
@@ -69,16 +136,37 @@
         "impact": "read_only",
         "target": "localhost",
         "task": "Verificar estado de integridad del repositorio y sintetizar hallazgos del ciclo SOC actual.",
-        "status": "pending",
-        "soc_stage": "detectado",
+        "status": "failed",
+        "soc_stage": "gobernado",
         "stage_history": [
             {
                 "stage": "detectado",
                 "at": "2026-12-08T21:35:00+00:00",
                 "note": "Misión cognitiva de consolidación y trazabilidad"
+            },
+            {
+                "stage": "detectado",
+                "at": "2026-12-08T21:37:56.436897+00:00",
+                "note": "Tarea recibida para cognitive: 'Verificar estado de integridad del repositorio y sintetizar hallazgos del ciclo SOC actual.'"
+            },
+            {
+                "stage": "enriquecido",
+                "at": "2026-12-08T21:37:57.236262+00:00",
+                "note": "Asignado a agente 'cognitive'"
+            },
+            {
+                "stage": "evaluado",
+                "at": "2026-12-08T21:37:57.236344+00:00",
+                "note": "Validación de entrada y riesgo completada"
+            },
+            {
+                "stage": "gobernado",
+                "at": "2026-12-08T21:37:57.236351+00:00",
+                "note": "Política y guardrails verificados"
             }
         ],
         "evidence_sha256": null,
-        "last_output": null
+        "last_output": null,
+        "error": "'EmergencyStop' object has no attribute 'inspect_text_for_injection'"
     }
 ]
