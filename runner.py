@@ -106,10 +106,13 @@ class AutonomousRunner:
         governance: Optional[GovernanceController] = None,
         pr_approval_callback: Optional[Callable[[Any], bool]] = None,
     ) -> None:
-        self.repo_slug = _resolve_setting_or_env(
-            ("github_repo", "GITHUB_REPO"),
-            ("ATOMUM_GITHUB_REPO", "GITHUB_REPOSITORY"),
-        ) or repo_slug
+        self.repo_slug = (
+            _resolve_setting_or_env(
+                ("github_repo", "GITHUB_REPO"),
+                ("ATOMUM_GITHUB_REPO", "GITHUB_REPOSITORY"),
+            )
+            or repo_slug
+        )
         self.context = ContextService()
         self.files = FileTools(base_dir=".")
         self.system = SystemTools()
@@ -465,10 +468,7 @@ class AutonomousRunner:
         auto_approve_explicit_run: bool = True,
     ) -> tuple[bool, str]:
         if self.governance.emergency_stop.is_triggered:
-            reason = (
-                self.governance.emergency_stop.halt_reason
-                or "EmergencyStop activo"
-            )
+            reason = self.governance.emergency_stop.halt_reason or "EmergencyStop activo"
             return False, f"Creación de PR bloqueada por EmergencyStop: {reason}"
 
         decision = self.governance.authorize_action(
@@ -585,6 +585,15 @@ class AutonomousRunner:
         except Exception as exc:
             logger.warning("⚠️ [Runner:GitHubAPI] Fallo en publicación directa vía API: %s", exc)
         return None
+
+    def _restore_workspace(self, target_file: str, original_code: str) -> None:
+        """Restaura el archivo objetivo y vuelve a main si existe el método en GitOperations."""
+        self.files.write_text_file(target_file, original_code)
+        if hasattr(self.git_ops, "checkout_branch"):
+            try:
+                self.git_ops.checkout_branch("main")
+            except Exception:
+                pass
 
     def _resolve_target_and_goal(
         self,
@@ -778,7 +787,7 @@ class AutonomousRunner:
             if hasattr(self.git_ops, "checkout_branch"):
                 self.git_ops.checkout_branch("main")
         else:
-            self.files.write_text_file(resolved_target, original_code)
+            self._restore_workspace(resolved_target, original_code)
             api_pr = self._publish_via_github_api(
                 branch_name=branch_name,
                 target_file=resolved_target,
