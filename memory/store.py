@@ -1,9 +1,10 @@
 """
 memory/store.py
 ---------------
-Gestor de persistencia transaccional v5.0 para ATOMUM (Autonomous SOC).
-Soporta Upstash Redis REST, PostgreSQL, fallback local con rotación por capacidad,
-política de retención y cifrado opcional en reposo mediante ATOMUM_ENC_KEY.
+Gestor de persistencia transaccional v5.1 para ATOMUM (Autonomous SOC).
+Optimizado para entornos serverless (Streamlit Cloud + GitHub Actions),
+Upstash Redis REST, PostgreSQL cloud (Neon/Supabase con SSL y wake-up retry),
+fallback local con rotación por capacidad y cifrado en reposo (ATOMUM_ENC_KEY).
 """
 
 from __future__ import annotations
@@ -16,7 +17,9 @@ import hmac
 import json
 import logging
 import os
-from typing import Any, Dict, Optional
+import time
+from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 
@@ -48,13 +51,44 @@ def _resolve_secret(raw_val: Any) -> str:
     return str(raw_val).strip()
 
 
+def _normalize_postgres_url(raw_url: Optional[str]) -> Optional[str]:
+    """Normaliza la URL de PostgreSQL y asegura sslmode=require en hosts remotos."""
+    if not raw_url or not isinstance(raw_url, str):
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+
+    # Compatibilidad con esquemas postgres:// antiguos
+    if cleaned.startswith("postgres://"):
+        cleaned = "postgresql://" + cleaned[len("postgres://") :]
+
+    try:
+        parsed = urlparse(cleaned)
+        host = (parsed.hostname or "").lower()
+        is_local = host in ("", "localhost", "127.0.0.1", "postgres", "db")
+        query_params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        if not is_local and "sslmode" not in query_params:
+            query_params["sslmode"] = "require"
+            cleaned = urlunparse(parsed._replace(query=urlencode(query_params)))
+    except Exception:
+        pass
+
+    return cleaned
+
+
 class _AtRestCipher:
     """Cifrado simétrico opcional en reposo controlado por ATOMUM_ENC_KEY."""
 
     PREFIX = "enc:v1:"
 
     def __init__(self, key_material: Optional[str] = None) -> None:
-        raw_key = (key_material or os.getenv("ATOMUM_ENC_KEY") or "").strip()
+        raw_key = (
+            key_material
+            or _resolve_secret(getattr(settings, "ATOMUM_ENC_KEY", None))
+            or os.getenv("ATOMUM_ENC_KEY")
+            or ""
+        ).strip()
         self._enabled = bool(raw_key)
         self._key_bytes = hashlib.sha256(raw_key.encode("utf-8")).digest() if raw_key else b""
         self._fernet = None
@@ -116,10 +150,11 @@ class _AtRestCipher:
 
 
 class PersistentStore:
-    """Gestor de persistencia transaccional para ATOMUM v5.0.
+    """Gestor de persistencia transaccional para ATOMUM v5.1.
 
     Almacena el estado de objetivos, parches propuestos y métricas de ejecución.
-    Combina Upstash Redis REST, PostgreSQL (si está disponible) y caché local con rotación.
+    Combina Upstash Redis REST, PostgreSQL cloud (con reintento por cold-start)
+    y caché local en memoria con rotación LRU.
     """
 
     def __init__(
@@ -129,13 +164,14 @@ class PersistentStore:
         default_retention_hours: int = 168,
         encryption_key: Optional[str] = None,
     ) -> None:
-        self.redis_url: Optional[str] = (
-            settings.UPSTASH_REDIS_REST_URL.strip()
-            if getattr(settings, "UPSTASH_REDIS_REST_URL", None)
-            else None
+        raw_redis_url = (
+            _resolve_secret(getattr(settings, "UPSTASH_REDIS_REST_URL", None))
+            or os.getenv("UPSTASH_REDIS_REST_URL", "")
         )
-        self.redis_token: str = _resolve_secret(
-            getattr(settings, "UPSTASH_REDIS_REST_TOKEN", None)
+        self.redis_url: Optional[str] = raw_redis_url.rstrip("/") if raw_redis_url else None
+        self.redis_token: str = (
+            _resolve_secret(getattr(settings, "UPSTASH_REDIS_REST_TOKEN", None))
+            or os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
         )
         self.namespace = "atomum:store"
         self.max_local_entries = max(10, max_local_entries)
@@ -143,29 +179,59 @@ class PersistentStore:
         self._cipher = _AtRestCipher(encryption_key)
         self._local_store: OrderedDict[str, Dict[str, Any]] = OrderedDict()
 
-        raw_db_url = getattr(settings, "POSTGRES_DATABASE_URL", None)
-        self.db_url: Optional[str] = raw_db_url.strip() if isinstance(raw_db_url, str) and raw_db_url.strip() else None
+        raw_db_url = (
+            _resolve_secret(getattr(settings, "POSTGRES_DATABASE_URL", None))
+            or os.getenv("POSTGRES_DATABASE_URL", "")
+            or os.getenv("DATABASE_URL", "")
+        )
+        self.db_url: Optional[str] = _normalize_postgres_url(raw_db_url)
         self._db_available: bool = False
+        self._db_initialized: bool = False
         self._db_error: Optional[str] = None
+        self._last_db_attempt: float = 0.0
 
         if self.db_url and psycopg2 is not None:
-            try:
-                self._init_db()
-                self._db_available = True
-            except Exception as exc:
-                self._db_error = str(exc)
-                logger.warning(
-                    "⚠️ [PersistentStore] PostgreSQL no accesible (%s); operando con Redis/caché local.",
-                    exc,
-                )
+            self._ensure_db_ready(force=True)
 
     def _get_db_connection(self) -> Any:
         if not self.db_url or psycopg2 is None:
             raise RuntimeError("PostgreSQL no configurado o driver psycopg2 no disponible.")
-        return psycopg2.connect(self.db_url, connect_timeout=5)
+        # connect_timeout=8 permite despertar instancias serverless en cold start (Neon/Supabase)
+        return psycopg2.connect(self.db_url, connect_timeout=8)
+
+    def _ensure_db_ready(self, *, force: bool = False) -> bool:
+        """Verifica e inicializa PostgreSQL con tolerancia a cold starts serverless."""
+        if not self.db_url or psycopg2 is None:
+            return False
+        if self._db_available and self._db_initialized:
+            return True
+
+        now = time.monotonic()
+        if not force and (now - self._last_db_attempt) < 15.0:
+            return False
+        self._last_db_attempt = now
+
+        for attempt in range(2):
+            try:
+                self._init_db()
+                self._db_available = True
+                self._db_initialized = True
+                self._db_error = None
+                return True
+            except Exception as exc:
+                self._db_available = False
+                self._db_error = str(exc)
+                if attempt == 0:
+                    time.sleep(1.2)
+                else:
+                    logger.warning(
+                        "⚠️ [PersistentStore] PostgreSQL no accesible tras reintento (%s); operando con Redis/caché local.",
+                        exc,
+                    )
+        return False
 
     def _init_db(self) -> None:
-        """Inicializa las tablas base en PostgreSQL para el registro de memoria y automejora."""
+        """Inicializa las tablas base e índices en PostgreSQL."""
         conn = self._get_db_connection()
         cur = conn.cursor()
         try:
@@ -176,6 +242,12 @@ class PersistentStore:
                     value JSONB,
                     updated_at TIMESTAMPTZ DEFAULT NOW()
                 );
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_system_metadata_updated_at
+                ON system_metadata (updated_at DESC);
                 """
             )
             conn.commit()
@@ -191,7 +263,6 @@ class PersistentStore:
         if not self.redis_url or not self.redis_token:
             return None
 
-        url = self.redis_url.rstrip("/")
         headers = {
             "Authorization": f"Bearer {self.redis_token}",
             "Content-Type": "application/json",
@@ -199,13 +270,13 @@ class PersistentStore:
         payload = [command] + list(args)
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.post(url, headers=headers, json=payload)
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                response = await client.post(self.redis_url, headers=headers, json=payload)
                 response.raise_for_status()
                 data = response.json()
                 return data.get("result") if isinstance(data, dict) else data
         except Exception as e:
-            logger.error("Error en llamada a Redis REST API: %s", e)
+            logger.warning("Error en llamada a Redis REST API (%s): %s", command, e)
             return None
 
     def _rotate_local_if_needed(self) -> None:
@@ -214,9 +285,14 @@ class PersistentStore:
 
     def _encode_envelope(self, value: Any, ttl_seconds: Optional[int] = None) -> str:
         now = datetime.now(timezone.utc)
+        effective_ttl = (
+            ttl_seconds
+            if ttl_seconds is not None
+            else int(self.default_retention_hours * 3600)
+        )
         expires_at = (
-            (now + timedelta(seconds=ttl_seconds)).isoformat()
-            if ttl_seconds and ttl_seconds > 0
+            (now + timedelta(seconds=effective_ttl)).isoformat()
+            if effective_ttl and effective_ttl > 0
             else None
         )
         raw_json = json.dumps(value, ensure_ascii=False, default=str)
@@ -260,8 +336,9 @@ class PersistentStore:
         """Persiste un registro en caché local, Redis y PostgreSQL (si está disponible)."""
         full_key = f"{self.namespace}:{key}"
         encoded = self._encode_envelope(value, ttl_seconds=ttl_seconds)
+        envelope_dict = json.loads(encoded)
 
-        self._local_store[full_key] = json.loads(encoded)
+        self._local_store[full_key] = envelope_dict
         self._local_store.move_to_end(full_key)
         self._rotate_local_if_needed()
 
@@ -270,7 +347,7 @@ class PersistentStore:
         else:
             await self._redis_call("SET", full_key, encoded)
 
-        if self._db_available and Json is not None:
+        if self._ensure_db_ready() and Json is not None:
             try:
                 conn = self._get_db_connection()
                 cur = conn.cursor()
@@ -282,26 +359,46 @@ class PersistentStore:
                         ON CONFLICT (key) DO UPDATE
                         SET value = EXCLUDED.value, updated_at = NOW();
                         """,
-                        (full_key, Json(json.loads(encoded))),
+                        (full_key, Json(envelope_dict)),
                     )
                     conn.commit()
                 finally:
                     cur.close()
                     conn.close()
             except Exception as exc:
+                self._db_available = False
+                self._db_error = str(exc)
                 logger.warning("No se pudo escribir '%s' en PostgreSQL: %s", key, exc)
 
     async def get_item(self, key: str) -> Optional[Any]:
-        """Recupera y descifra un registro desde Redis, PostgreSQL o caché local."""
+        """Recupera y descifra un registro desde caché local, Redis o PostgreSQL."""
         full_key = f"{self.namespace}:{key}"
 
+        # 1. Lectura rápida en memoria local vigente
+        local_env = self._local_store.get(full_key)
+        if local_env is not None:
+            decoded = self._decode_envelope(local_env)
+            if decoded is not None:
+                self._local_store.move_to_end(full_key)
+                return decoded
+            self._local_store.pop(full_key, None)
+
+        # 2. Caché distribuida en Upstash Redis
         redis_raw = await self._redis_call("GET", full_key)
         if redis_raw is not None:
             decoded = self._decode_envelope(redis_raw)
             if decoded is not None:
+                try:
+                    self._local_store[full_key] = (
+                        json.loads(redis_raw) if isinstance(redis_raw, str) else redis_raw
+                    )
+                    self._rotate_local_if_needed()
+                except Exception:
+                    pass
                 return decoded
 
-        if self._db_available:
+        # 3. Persistencia durable en PostgreSQL
+        if self._ensure_db_ready():
             try:
                 conn = self._get_db_connection()
                 cur = conn.cursor()
@@ -314,27 +411,60 @@ class PersistentStore:
                     if row and row[0] is not None:
                         decoded = self._decode_envelope(row[0])
                         if decoded is not None:
+                            self._local_store[full_key] = row[0]
+                            self._rotate_local_if_needed()
                             return decoded
                 finally:
                     cur.close()
                     conn.close()
             except Exception as exc:
+                self._db_available = False
+                self._db_error = str(exc)
                 logger.warning("No se pudo leer '%s' desde PostgreSQL: %s", key, exc)
 
-        local_env = self._local_store.get(full_key)
-        if local_env is not None:
-            decoded = self._decode_envelope(local_env)
-            if decoded is None:
-                self._local_store.pop(full_key, None)
-            return decoded
         return None
+
+    async def list_keys(self, prefix: str = "", limit: int = 100) -> List[str]:
+        """Lista claves almacenadas bajo un prefijo (útil para sincronizar UI y workers)."""
+        search_prefix = f"{self.namespace}:{prefix}%"
+        strip_len = len(f"{self.namespace}:")
+        found: List[str] = []
+
+        if self._ensure_db_ready():
+            try:
+                conn = self._get_db_connection()
+                cur = conn.cursor()
+                try:
+                    cur.execute(
+                        """
+                        SELECT key FROM system_metadata
+                        WHERE key LIKE %s
+                        ORDER BY updated_at DESC
+                        LIMIT %s;
+                        """,
+                        (search_prefix, max(1, int(limit))),
+                    )
+                    found = [row[0][strip_len:] for row in cur.fetchall() if row and row[0]]
+                    return found
+                finally:
+                    cur.close()
+                    conn.close()
+            except Exception as exc:
+                logger.warning("No se pudieron listar claves desde PostgreSQL: %s", exc)
+
+        local_prefix = f"{self.namespace}:{prefix}"
+        return [
+            k[strip_len:]
+            for k in reversed(self._local_store.keys())
+            if k.startswith(local_prefix)
+        ][:limit]
 
     async def delete_item(self, key: str) -> None:
         """Elimina una clave de todas las capas de persistencia."""
         full_key = f"{self.namespace}:{key}"
         self._local_store.pop(full_key, None)
         await self._redis_call("DEL", full_key)
-        if self._db_available:
+        if self._ensure_db_ready():
             try:
                 conn = self._get_db_connection()
                 cur = conn.cursor()
@@ -359,10 +489,36 @@ class PersistentStore:
             self._local_store.pop(k, None)
         return len(expired_keys)
 
+    def purge_expired_db(self) -> int:
+        """Purga filas expiradas en PostgreSQL para mantener el uso dentro de la capa gratuita."""
+        if not self._ensure_db_ready():
+            return 0
+        try:
+            conn = self._get_db_connection()
+            cur = conn.cursor()
+            try:
+                cur.execute(
+                    """
+                    DELETE FROM system_metadata
+                    WHERE (value->>'expires_at') IS NOT NULL
+                      AND (value->>'expires_at')::timestamptz <= NOW();
+                    """
+                )
+                deleted = cur.rowcount or 0
+                conn.commit()
+                return int(deleted)
+            finally:
+                cur.close()
+                conn.close()
+        except Exception as exc:
+            logger.warning("No se pudieron purgar registros expirados en PostgreSQL: %s", exc)
+            return 0
+
     def health_check(self) -> Dict[str, Any]:
         """Devuelve el estado del subsistema de persistencia para monitoreo."""
         return {
             "redis_configured": bool(self.redis_url and self.redis_token),
+            "postgres_configured": bool(self.db_url),
             "postgres_available": self._db_available,
             "postgres_error": self._db_error,
             "encryption_at_rest": self._cipher.enabled,
