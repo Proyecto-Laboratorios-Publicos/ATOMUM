@@ -52,7 +52,7 @@
         "priority": "medium",
         "impact": "read_only",
         "target": "localhost",
-        "task": "Auditar políticas de gobernanza, guardrails contra Prompt Injection y estado de EmergencyStop en ATOMUM v5.2.",
+        "task": "Auditar políticas de gobernanza, guardrails contra Prompt Injection y estado de EmergencyStop en ATOMUM v5.3.",
         "status": "pending",
         "soc_stage": "detectado",
         "stage_history": [
