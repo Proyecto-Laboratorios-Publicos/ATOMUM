@@ -16,19 +16,26 @@ DEFAULT_MAX_JSON_BYTES = 5 * 1024 * 1024  # 5 MB
 
 
 def _safe_finite_float(value: Any) -> Optional[float]:
-    """Convierte un valor numérico (excluyendo booleanos) a ``float`` finito si es posible."""
+    """Convierte un valor numérico (excluyendo booleanos) a ``float`` finito si es posible.
+
+    Args:
+        value (Any): Valor a evaluar y convertir.
+
+    Returns:
+        Optional[float]: El valor flotante finito o ``None`` si la conversión no es válida.
+    """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
         numeric = float(value)
-    except (OverflowError, TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError) as err:
+        logger.debug("Fallo al convertir valor a float: %s", err)
         return None
     return numeric if math.isfinite(numeric) else None
 
 
 class DataTools:
-    """
-    Herramientas de procesamiento de datos para ATOMUM v5.0.
+    """Herramientas de procesamiento de datos para ATOMUM v5.0.
 
     Encapsula lectura segura de archivos JSON y generación de resúmenes
     de métricas/eventos manteniendo 100% de retrocompatibilidad y cumplimiento
@@ -41,19 +48,19 @@ class DataTools:
         actor_name: str = "DataTools",
         max_file_bytes: int = DEFAULT_MAX_JSON_BYTES,
     ) -> None:
-        """
-        Inicializa la clase ``DataTools`` con los parámetros de control y gobernanza.
+        """Inicializa la clase ``DataTools`` con los parámetros de control y gobernanza.
 
         Args:
-            governance: Controlador de gobernanza opcional asociado a la instancia.
-            actor_name: Identificador del actor que invoca las operaciones.
-            max_file_bytes: Límite máximo permitido en bytes para leer archivos JSON.
+            governance (Optional[GovernanceController]): Controlador de gobernanza opcional asociado.
+            actor_name (str): Identificador del actor que invoca las operaciones.
+            max_file_bytes (int): Límite máximo permitido en bytes para leer archivos JSON.
         """
         self.governance: Optional[GovernanceController] = governance
         self.actor_name: str = actor_name
         try:
             parsed_limit = int(max_file_bytes)
-        except (OverflowError, TypeError, ValueError):
+        except (OverflowError, TypeError, ValueError) as err:
+            logger.warning("Límite de tamaño inválido, usando por defecto: %s", err)
             parsed_limit = DEFAULT_MAX_JSON_BYTES
         self.max_file_bytes: int = (
             parsed_limit if parsed_limit > 0 else DEFAULT_MAX_JSON_BYTES
@@ -62,15 +69,14 @@ class DataTools:
 
     @enforce_policy(impact=ActionImpact.READ_ONLY, action_name="read_json_file")
     def read_json_file(self, file_path: Union[str, Path]) -> Optional[Dict[str, Any]]:
-        """
-        Lee y carga datos estructurados de un archivo JSON de forma segura.
+        """Lee y carga datos estructurados de un archivo JSON de forma segura.
 
         Args:
-            file_path: Ruta al archivo JSON a leer. Puede ser una cadena o un
+            file_path (Union[str, Path]): Ruta al archivo JSON a leer. Puede ser una cadena o un
                 objeto :class:`pathlib.Path`.
 
         Returns:
-            Un diccionario con el contenido del JSON si la operación tiene éxito
+            Optional[Dict[str, Any]]: Un diccionario con el contenido del JSON si la operación tiene éxito
             y la raíz es un objeto JSON, o ``None`` en caso de error.
         """
         path: Path = Path(file_path)
@@ -126,14 +132,13 @@ class DataTools:
         return None
 
     def summarize_metrics(self, data_list: Optional[Iterable[Any]]) -> Dict[str, Any]:
-        """
-        Genera un resumen de una secuencia de eventos o métricas.
+        """Genera un resumen de una secuencia de eventos o métricas.
 
         Args:
-            data_list: Lista o iterable de elementos (diccionarios, números, etc.).
+            data_list (Optional[Iterable[Any]]): Lista o iterable de elementos (diccionarios, números, etc.).
 
         Returns:
-            Un diccionario con ``total_records``, ``sample_records`` y
+            Dict[str, Any]: Un diccionario con ``total_records``, ``sample_records`` y
             ``numeric_stats`` / ``status_counts`` cuando correspondan.
         """
         items: List[Any] = list(data_list) if data_list is not None else []
