@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 from datetime import datetime, timezone
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 
@@ -14,7 +14,9 @@ except Exception:
 
 
 class GitHubPRClient:
-    """Cliente robusto para gestionar ramas y crear Pull Requests vía API REST de GitHub."""
+    """Cliente robusto para gestionar ramas, Pull Requests y Workflows vía API REST de GitHub."""
+
+    DEFAULT_REPO = "Proyecto-Laboratorios-Publicos/ATOMUM"
 
     def __init__(self, token: Optional[str] = None) -> None:
         settings_token = (
@@ -143,3 +145,67 @@ class GitHubPRClient:
                 )
 
             return response.json()
+
+    def trigger_workflow(
+        self,
+        workflow_id: str = "autonomous_soc.yml",
+        *,
+        repo: str = DEFAULT_REPO,
+        ref: str = "main",
+        inputs: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Dispara un workflow de GitHub Actions vía workflow_dispatch (ejecución remota sin bloqueo)."""
+        url = f"{self.base_url}/repos/{repo}/actions/workflows/{workflow_id}/dispatches"
+        clean_inputs = {k: str(v) for k, v in (inputs or {}).items() if v is not None}
+        payload: Dict[str, Any] = {"ref": ref}
+        if clean_inputs:
+            payload["inputs"] = clean_inputs
+
+        with httpx.Client(timeout=20.0) as client:
+            response = client.post(url, headers=self._headers(), json=payload)
+            if response.status_code not in (200, 201, 204):
+                try:
+                    err_detail = response.json()
+                except Exception:
+                    err_detail = response.text
+                raise RuntimeError(
+                    f"No se pudo disparar el workflow '{workflow_id}' ({response.status_code}): {err_detail}"
+                )
+
+        return {
+            "status": "dispatched",
+            "repo": repo,
+            "workflow_id": workflow_id,
+            "ref": ref,
+            "inputs": clean_inputs,
+            "actions_url": f"https://github.com/{repo}/actions/workflows/{workflow_id}",
+            "dispatched_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    def get_recent_workflow_runs(
+        self,
+        workflow_id: str = "autonomous_soc.yml",
+        *,
+        repo: str = DEFAULT_REPO,
+        limit: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """Consulta las últimas ejecuciones del worker autónomo en GitHub Actions."""
+        url = f"{self.base_url}/repos/{repo}/actions/workflows/{workflow_id}/runs"
+        params = {"per_page": max(1, min(int(limit), 20))}
+
+        with httpx.Client(timeout=15.0) as client:
+            response = client.get(url, headers=self._headers(), params=params)
+            if response.status_code != 200:
+                return []
+            runs = response.json().get("workflow_runs") or []
+            return [
+                {
+                    "id": r.get("id"),
+                    "status": r.get("status"),
+                    "conclusion": r.get("conclusion"),
+                    "event": r.get("event"),
+                    "created_at": r.get("created_at"),
+                    "html_url": r.get("html_url"),
+                }
+                for r in runs
+            ]
