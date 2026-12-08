@@ -15,6 +15,17 @@ logger = logging.getLogger("atomum.skills.data")
 DEFAULT_MAX_JSON_BYTES = 5 * 1024 * 1024  # 5 MB
 
 
+def _safe_finite_float(value: Any) -> Optional[float]:
+    """Convierte un valor numérico (excluyendo booleanos) a ``float`` finito si es posible."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        numeric = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
 class DataTools:
     """
     Herramientas de procesamiento de datos para ATOMUM v5.0.
@@ -30,10 +41,23 @@ class DataTools:
         actor_name: str = "DataTools",
         max_file_bytes: int = DEFAULT_MAX_JSON_BYTES,
     ) -> None:
-        """Inicializa la clase mostrando un mensaje informativo."""
+        """
+        Inicializa la clase ``DataTools`` con los parámetros de control y gobernanza.
+
+        Args:
+            governance: Controlador de gobernanza opcional asociado a la instancia.
+            actor_name: Identificador del actor que invoca las operaciones.
+            max_file_bytes: Límite máximo permitido en bytes para leer archivos JSON.
+        """
         self.governance: Optional[GovernanceController] = governance
         self.actor_name: str = actor_name
-        self.max_file_bytes: int = max_file_bytes
+        try:
+            parsed_limit = int(max_file_bytes)
+        except (OverflowError, TypeError, ValueError):
+            parsed_limit = DEFAULT_MAX_JSON_BYTES
+        self.max_file_bytes: int = (
+            parsed_limit if parsed_limit > 0 else DEFAULT_MAX_JSON_BYTES
+        )
         print("📊 [Skills: Data] Herramientas de procesamiento de datos inicializadas.")
 
     @enforce_policy(impact=ActionImpact.READ_ONLY, action_name="read_json_file")
@@ -70,21 +94,33 @@ class DataTools:
 
             with path.open("r", encoding="utf-8") as f:
                 data: Any = json.load(f)
+
             if not isinstance(data, dict):
-                msg = f"❌ [Skills: Data Error] El JSON en '{file_path}' no contiene un objeto raíz (dict)."
+                msg = (
+                    f"❌ [Skills: Data Error] El JSON en '{file_path}' "
+                    "no contiene un objeto raíz (dict)."
+                )
                 print(msg)
                 logger.warning(msg)
                 return None
+
             print(f"✅ [Skills: Data] Archivo JSON leído con éxito: '{file_path}'")
             return data
+        except UnicodeDecodeError as ude:
+            msg = f"❌ [Skills: Data Error] Error de codificación UTF-8 en '{file_path}': {ude}"
+            print(msg)
+            logger.error("UnicodeDecodeError leyendo %s: %s", file_path, ude)
         except json.JSONDecodeError as jde:
-            print(f"❌ [Skills: Data Error] No se pudo parsear el JSON: {jde}")
+            msg = f"❌ [Skills: Data Error] No se pudo parsear el JSON: {jde}"
+            print(msg)
             logger.error("JSONDecodeError leyendo %s: %s", file_path, jde)
         except OSError as ose:
-            print(f"❌ [Skills: Data Error] Error al abrir/leer el archivo: {ose}")
+            msg = f"❌ [Skills: Data Error] Error al abrir/leer el archivo: {ose}"
+            print(msg)
             logger.error("OSError leyendo %s: %s", file_path, ose)
         except Exception as e:
-            print(f"❌ [Skills: Data Error] Error inesperado: {e}")
+            msg = f"❌ [Skills: Data Error] Error inesperado: {e}"
+            print(msg)
             logger.exception("Error inesperado leyendo %s", file_path)
 
         return None
@@ -102,16 +138,14 @@ class DataTools:
         """
         items: List[Any] = list(data_list) if data_list is not None else []
         total_items: int = len(items)
-        numeric_values: List[float] = [
-            float(x)
-            for x in items
-            if isinstance(x, (int, float))
-            and not isinstance(x, bool)
-            and math.isfinite(float(x))
-        ]
-
+        numeric_values: List[float] = []
         status_counts: Dict[str, int] = {}
+
         for item in items:
+            numeric = _safe_finite_float(item)
+            if numeric is not None:
+                numeric_values.append(numeric)
+
             if isinstance(item, dict):
                 raw_status = item.get("status") or item.get("severity")
                 if raw_status is not None:
