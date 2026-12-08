@@ -5,9 +5,9 @@ from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+from pathlib import Path
 import re
 import time
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
@@ -102,17 +102,55 @@ def _normalize_crypto_payload(raw_payload: Any) -> Dict[str, Any]:
     raise ValueError("observed_crypto debe ser un diccionario, BaseModel o dataclass válido.")
 
 
+_BUILTIN_CPE_ENTRIES: List[Dict[str, Any]] = [
+    {
+        "vendor": "openbsd",
+        "product": "openssh",
+        "aliases": ["ssh", "openssh-server"],
+        "cpe": "cpe:2.3:a:openbsd:openssh:*:*:*:*:*:*:*:*",
+        "cves": ["CVE-2023-38408", "CVE-2024-6387"],
+        "max_cvss": 9.8,
+    },
+    {
+        "vendor": "nginx",
+        "product": "nginx",
+        "aliases": ["nginx-ingress"],
+        "cpe": "cpe:2.3:a:nginx:nginx:*:*:*:*:*:*:*:*",
+        "cves": ["CVE-2021-23017", "CVE-2022-41741"],
+        "max_cvss": 7.7,
+    },
+    {
+        "vendor": "apache",
+        "product": "http_server",
+        "aliases": ["apache", "httpd"],
+        "cpe": "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*",
+        "cves": ["CVE-2021-41773", "CVE-2023-25690"],
+        "max_cvss": 9.8,
+    },
+    {
+        "vendor": "openssl",
+        "product": "openssl",
+        "aliases": ["ssl", "tls"],
+        "cpe": "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*",
+        "cves": ["CVE-2022-0778", "CVE-2023-0286"],
+        "max_cvss": 7.5,
+    },
+]
+
+
 class OfflineCPERepository:
     """Consulta determinista y offline sobre cpe_database.json con caché TTL."""
 
     def __init__(
         self,
-        entries: List[Dict[str, Any]],
+        entries: Optional[List[Dict[str, Any]]] = None,
         *,
         ttl_seconds: float = 300.0,
         max_cache_entries: int = 1024,
     ) -> None:
-        self.entries = entries
+        self.entries: List[Dict[str, Any]] = (
+            list(entries) if entries is not None else list(_BUILTIN_CPE_ENTRIES)
+        )
         self.ttl_seconds = max(0.0, float(ttl_seconds))
         self.max_cache_entries = max(16, int(max_cache_entries))
         self._cache: OrderedDict[str, Tuple[float, List[CPEMatch]]] = OrderedDict()
@@ -187,7 +225,7 @@ class OfflineCPERepository:
             cleaned,
         )
         for product, ver in slash_matches:
-            ver_clean = ver.lower()
+            ver_clean = ver.lstrip("v").lower()
             tokens.append(f"{product}:{ver_clean}")
             base_ver = re.match(r"^(\d+(?:\.\d+){0,2})", ver_clean)
             if base_ver and base_ver.group(1) != ver_clean:
@@ -219,7 +257,8 @@ class OfflineCPERepository:
                 continue
             vendor = str(item.get("vendor", "")).lower().strip()
             product = str(item.get("product", "")).lower().strip()
-            version = str(item.get("version", "")).strip() or None
+            raw_version = str(item.get("version", "")).strip()
+            version = raw_version.lstrip("vV") or None
             cpe_uri = str(item.get("cpe", item.get("cpe_uri", ""))).strip()
             aliases = [
                 str(a).lower().strip()
@@ -291,6 +330,9 @@ class CBOMAnalyzer:
         "DEPRECATED_CIPHER_TOKEN": (
             "Sustituir primitivas simétricas heredadas por cifrados AEAD modernos."
         ),
+        "WEAK_SIGNATURE_ALGORITHM": (
+            "Reemplazar firmas basadas en MD5 o SHA-1 por SHA-256/SHA-384 o esquemas de firma aprobados."
+        ),
         "WEAK_RSA_KEY": (
             "Rotar certificado X.509 hacia RSA >= 3072 bits o ECDSA P-384 como transición previa a ML-DSA."
         ),
@@ -311,7 +353,6 @@ class CBOMAnalyzer:
     ) -> CBOMAsset:
         data = _normalize_crypto_payload(observed_crypto)
 
-        # Compatibilidad dual: esquema clásico y esquema de TLSAuditResult
         tls_ver_raw = data.get("tls_version") or data.get("negotiated_version")
         cipher_raw = data.get("cipher_suite")
         key_alg_raw = data.get("key_algorithm") or data.get("public_key_algo")
@@ -338,7 +379,6 @@ class CBOMAnalyzer:
             if hint and hint not in hints:
                 hints.append(hint)
 
-        # 1. Incorporar hallazgos directos emitidos por TLSAuditor si existen
         for finding in data.get("findings", []):
             if not isinstance(finding, dict):
                 continue
@@ -347,7 +387,6 @@ class CBOMAnalyzer:
             if code and sev in {"CRITICAL", "HIGH", "MEDIUM"}:
                 _add_flag(f"{code}:{sev}", code)
 
-        # 2. Reglas deterministas sobre telemetría cruda
         if tls_ver and tls_ver.upper() in self._WEAK_TLS:
             _add_flag(f"WEAK_TLS_VERSION:{tls_ver}", "WEAK_TLS_VERSION")
 
@@ -361,7 +400,7 @@ class CBOMAnalyzer:
             sig_upper = sig_alg.upper()
             for weak_sig in self._WEAK_SIGS:
                 if weak_sig in sig_upper:
-                    _add_flag(f"WEAK_SIGNATURE_ALGORITHM:{sig_alg}", "WEAK_CIPHER_SUITE")
+                    _add_flag(f"WEAK_SIGNATURE_ALGORITHM:{sig_alg}", "WEAK_SIGNATURE_ALGORITHM")
 
         if key_alg and key_bits is not None:
             alg_upper = key_alg.upper()
@@ -370,11 +409,9 @@ class CBOMAnalyzer:
             elif ("EC" in alg_upper or "ECDSA" in alg_upper) and key_bits < 256:
                 _add_flag(f"WEAK_ECC_KEY_SIZE:{key_bits}b", "WEAK_RSA_KEY")
 
-        # 3. Evaluación de postura Post-Cuántica (PQC)
         if not pqc_ready and (tls_ver or cipher or key_alg):
             _add_flag("NO_PQC_KEY_EXCHANGE:MEDIUM", "NO_PQC_KEY_EXCHANGE")
 
-        # Determinar nivel de riesgo cuántico y estado de preparación
         explicit_risk = str(data.get("quantum_risk_level", "")).upper().strip()
         if explicit_risk in {"LOW", "MEDIUM", "HIGH"}:
             quantum_risk_level = explicit_risk
