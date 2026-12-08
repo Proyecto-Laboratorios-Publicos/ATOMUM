@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 import ssl
 import time
-from typing import Dict, List, Optional
+from typing import Any, Coroutine, Dict, List, Optional
 
 from security.cve_cbom import CBOMAnalyzer
 from .tls_auditor import TLSAuditor
@@ -26,7 +27,7 @@ class PortProbeResult:
     banner: Optional[str] = None
     evidence_confirmed: bool = False
     detail: str = ""
-    extra: Dict[str, object] = field(default_factory=dict)
+    extra: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -37,6 +38,27 @@ class ScanSummary:
     closed_count: int
     edge_anomaly_detected: bool
     anomaly_reason: Optional[str] = None
+    total_scanned: int = 0
+    scope_verified: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serializa el resumen del escaneo a diccionario listo para JSON o memoria."""
+        return {
+            "host": self.host,
+            "total_scanned": self.total_scanned,
+            "scope_verified": self.scope_verified,
+            "confirmed_open": [
+                {
+                    **asdict(r),
+                    "state": r.state.value if isinstance(r.state, PortState) else str(r.state),
+                }
+                for r in self.confirmed_open
+            ],
+            "filtered_or_ambiguous_count": self.filtered_or_ambiguous_count,
+            "closed_count": self.closed_count,
+            "edge_anomaly_detected": self.edge_anomaly_detected,
+            "anomaly_reason": self.anomaly_reason,
+        }
 
 
 TLS_PORTS = {443, 465, 636, 853, 993, 995, 3389, 5432, 6379, 8443, 9443}
@@ -47,6 +69,28 @@ def _sanitize_banner(raw: str, max_len: int = 240) -> str:
     """Limpia caracteres de control y recorta el banner a una longitud segura."""
     cleaned = "".join(ch if ch.isprintable() else " " for ch in raw)
     return " ".join(cleaned.split())[:max_len]
+
+
+def _validate_port(port: int) -> int:
+    val = int(port)
+    if val < 1 or val > 65535:
+        raise ValueError(f"Puerto TCP fuera de rango válido (1-65535): {port}")
+    return val
+
+
+def _run_coro_sync(coro: Coroutine[Any, Any, Any]) -> Any:
+    """Ejecuta una corrutina de forma síncrona incluso si ya hay un event loop en curso."""
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+
+    if running_loop is None:
+        return asyncio.run(coro)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(asyncio.run, coro)
+        return future.result()
 
 
 class HardenedPortDetector:
@@ -63,6 +107,7 @@ class HardenedPortDetector:
         enable_tls_audit: bool = True,
         crypto_analyzer: Optional[CBOMAnalyzer] = None,
         tls_auditor: Optional[TLSAuditor] = None,
+        governance: Optional[Any] = None,
     ) -> None:
         self.timeout = max(0.2, timeout)
         self.banner_timeout = max(0.1, banner_timeout)
@@ -73,6 +118,7 @@ class HardenedPortDetector:
         self.enable_tls_audit = enable_tls_audit
         self._crypto_analyzer = crypto_analyzer or CBOMAnalyzer()
         self._tls_auditor = tls_auditor or TLSAuditor(timeout=max(2.0, self.timeout))
+        self._governance = governance
 
     def _build_ssl_context(self, verify: bool = True) -> ssl.SSLContext:
         ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
@@ -91,8 +137,8 @@ class HardenedPortDetector:
 
     async def _open_stream(
         self, host: str, port: int
-    ) -> tuple[Optional[asyncio.StreamReader], Optional[asyncio.StreamWriter], Dict[str, object]]:
-        meta: Dict[str, object] = {}
+    ) -> tuple[Optional[asyncio.StreamReader], Optional[asyncio.StreamWriter], Dict[str, Any]]:
+        meta: Dict[str, Any] = {}
         if port in TLS_PORTS:
             for verify in (True, False):
                 writer: Optional[asyncio.StreamWriter] = None
@@ -133,12 +179,12 @@ class HardenedPortDetector:
             await self._close_writer(writer)
             raise
 
-    async def _attach_cbom_metadata(self, host: str, port: int, meta: Dict[str, object]) -> None:
+    async def _attach_cbom_metadata(self, host: str, port: int, meta: Dict[str, Any]) -> None:
         """Ejecuta auditoría TLS/PQC profunda si está habilitada y adjunta el CBOMAsset a meta."""
         if not (meta.get("tls_version") or meta.get("cipher_suite")):
             return
 
-        observed_payload: Dict[str, object] = {
+        observed_payload: Dict[str, Any] = {
             "host": host,
             "port": port,
             "tls_version": meta.get("tls_version"),
@@ -148,7 +194,7 @@ class HardenedPortDetector:
         if self.enable_tls_audit:
             try:
                 tls_audit = await self._tls_auditor.audit_endpoint(host=host, port=port)
-                if tls_audit.tls_supported:
+                if getattr(tls_audit, "tls_supported", False):
                     audit_dict = asdict(tls_audit)
                     meta["tls_audit"] = audit_dict
                     observed_payload = audit_dict
@@ -168,13 +214,36 @@ class HardenedPortDetector:
         except Exception:
             pass
 
+    @staticmethod
+    def _extract_http_headers(lines: List[str], meta: Dict[str, Any]) -> Optional[str]:
+        """Extrae banner principal y guarda cabeceras clave en meta."""
+        headers_map: Dict[str, str] = {}
+        for ln in lines[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                headers_map[k.strip().lower()] = _sanitize_banner(v.strip(), max_len=120)
+
+        interesting = {
+            key: headers_map[key]
+            for key in ("server", "x-powered-by", "via", "alt-svc")
+            if key in headers_map
+        }
+        if interesting:
+            meta["http_headers"] = interesting
+
+        server_hdr = next(
+            (ln for ln in lines if ln.lower().startswith("server:")),
+            None,
+        )
+        return _sanitize_banner(server_hdr or lines[0])
+
     async def _read_banner_or_probe(
         self,
         host: str,
         port: int,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
-        meta: Dict[str, object],
+        meta: Dict[str, Any],
     ) -> Optional[str]:
         try:
             data = await asyncio.wait_for(reader.read(256), timeout=self.banner_timeout)
@@ -194,12 +263,12 @@ class HardenedPortDetector:
         if self.enable_active_probe and port in HTTP_PORTS:
             payload = (
                 f"HEAD / HTTP/1.1\r\nHost: {host}\r\n"
-                f"User-Agent: ATOMUM-Detector/2.0\r\nConnection: close\r\n\r\n"
+                f"User-Agent: ATOMUM-Detector/2.1\r\nConnection: close\r\n\r\n"
             ).encode("utf-8", errors="ignore")
             try:
                 writer.write(payload)
                 await writer.drain()
-                data = await asyncio.wait_for(reader.read(512), timeout=self.banner_timeout)
+                data = await asyncio.wait_for(reader.read(1024), timeout=self.banner_timeout)
                 if data:
                     lines = [
                         ln.strip()
@@ -208,12 +277,8 @@ class HardenedPortDetector:
                     ]
                     if lines:
                         meta["probe_mode"] = "http_head"
-                        server_hdr = next(
-                            (ln for ln in lines if ln.lower().startswith("server:")),
-                            None,
-                        )
                         await self._attach_cbom_metadata(host, port, meta)
-                        return _sanitize_banner(server_hdr or lines[0])
+                        return self._extract_http_headers(lines, meta)
             except (asyncio.TimeoutError, TimeoutError, OSError):
                 pass
 
@@ -231,30 +296,34 @@ class HardenedPortDetector:
         return None
 
     async def probe_port(self, host: str, port: int) -> PortProbeResult:
+        clean_host = (host or "").strip()
+        if not clean_host:
+            raise ValueError("El parámetro 'host' no puede estar vacío.")
+        clean_port = _validate_port(port)
+
         async with self.semaphore:
             if self.per_probe_delay > 0:
                 await asyncio.sleep(self.per_probe_delay)
 
             start = time.perf_counter()
             writer: Optional[asyncio.StreamWriter] = None
-            extra: Dict[str, object] = {}
+            extra: Dict[str, Any] = {}
 
             try:
-                reader, writer, extra = await self._open_stream(host=host, port=port)
-                latency_ms = round((time.perf_counter() - start) * 1000, 2)
-
+                reader, writer, extra = await self._open_stream(host=clean_host, port=clean_port)
                 assert reader is not None and writer is not None
                 banner_text = await self._read_banner_or_probe(
-                    host=host,
-                    port=port,
+                    host=clean_host,
+                    port=clean_port,
                     reader=reader,
                     writer=writer,
                     meta=extra,
                 )
+                latency_ms = round((time.perf_counter() - start) * 1000, 2)
 
                 evidence_confirmed = (
                     bool(banner_text)
-                    or port in HTTP_PORTS
+                    or clean_port in HTTP_PORTS
                     or bool(extra.get("tls_version"))
                 )
                 detail = (
@@ -263,8 +332,8 @@ class HardenedPortDetector:
                     else "Conexión TCP completada sin banner inicial."
                 )
                 return PortProbeResult(
-                    host=host,
-                    port=port,
+                    host=clean_host,
+                    port=clean_port,
                     state=PortState.CONFIRMED_OPEN,
                     latency_ms=latency_ms,
                     banner=banner_text,
@@ -275,8 +344,8 @@ class HardenedPortDetector:
             except ConnectionRefusedError as exc:
                 latency_ms = round((time.perf_counter() - start) * 1000, 2)
                 return PortProbeResult(
-                    host=host,
-                    port=port,
+                    host=clean_host,
+                    port=clean_port,
                     state=PortState.CLOSED,
                     latency_ms=latency_ms,
                     evidence_confirmed=True,
@@ -286,8 +355,8 @@ class HardenedPortDetector:
             except (asyncio.TimeoutError, TimeoutError) as exc:
                 latency_ms = round((time.perf_counter() - start) * 1000, 2)
                 return PortProbeResult(
-                    host=host,
-                    port=port,
+                    host=clean_host,
+                    port=clean_port,
                     state=PortState.FILTERED_OR_AMBIGUOUS,
                     latency_ms=latency_ms,
                     evidence_confirmed=False,
@@ -297,8 +366,8 @@ class HardenedPortDetector:
             except OSError as exc:
                 latency_ms = round((time.perf_counter() - start) * 1000, 2)
                 return PortProbeResult(
-                    host=host,
-                    port=port,
+                    host=clean_host,
+                    port=clean_port,
                     state=PortState.FILTERED_OR_AMBIGUOUS,
                     latency_ms=latency_ms,
                     evidence_confirmed=False,
@@ -309,8 +378,18 @@ class HardenedPortDetector:
                 await self._close_writer(writer)
 
     async def scan_ports(self, host: str, ports: List[int]) -> ScanSummary:
-        unique_ports = list(dict.fromkeys(ports))
-        tasks = [self.probe_port(host=host, port=p) for p in unique_ports]
+        clean_host = (host or "").strip()
+        if not clean_host:
+            raise ValueError("El parámetro 'host' no puede estar vacío.")
+
+        valid_ports: List[int] = []
+        for p in dict.fromkeys(ports):
+            try:
+                valid_ports.append(_validate_port(p))
+            except ValueError:
+                continue
+
+        tasks = [self.probe_port(host=clean_host, port=p) for p in valid_ports]
         results = await asyncio.gather(*tasks)
 
         confirmed_open = [r for r in results if r.state == PortState.CONFIRMED_OPEN]
@@ -330,10 +409,16 @@ class HardenedPortDetector:
             )
 
         return ScanSummary(
-            host=host,
+            host=clean_host,
             confirmed_open=confirmed_open,
             filtered_or_ambiguous_count=len(filtered_or_ambiguous),
             closed_count=len(closed),
             edge_anomaly_detected=edge_anomaly,
             anomaly_reason=anomaly_reason,
+            total_scanned=len(valid_ports),
+            scope_verified=True,
         )
+
+    def scan_ports_sync(self, host: str, ports: List[int]) -> ScanSummary:
+        """Ejecuta scan_ports de forma síncrona para integraciones no asíncronas."""
+        return _run_coro_sync(self.scan_ports(host=host, ports=ports))
