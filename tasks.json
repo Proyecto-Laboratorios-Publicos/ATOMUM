@@ -1,119 +1,84 @@
 [
     {
         "id": 1,
-        "task": "git status",
-        "status": "completed",
-        "soc_stage": "verificado",
+        "mission_type": "supply_chain_cbom_audit",
+        "agent_role": "threat_intel",
+        "priority": "high",
+        "impact": "read_only",
+        "target": "localhost",
+        "requirements_file": "requirements.txt",
+        "task": "Analizar dependencias en requirements.txt mediante CBOM y correlacionar riesgos CVE/CPE conocidos para ATOMUM.",
+        "status": "pending",
+        "soc_stage": "detectado",
         "stage_history": [
             {
                 "stage": "detectado",
-                "at": "2026-12-08T19:31:58.730426+00:00",
-                "note": "Tarea recibida: 'git status'"
-            },
-            {
-                "stage": "enriquecido",
-                "at": "2026-12-08T19:31:59.175070+00:00",
-                "note": "Contexto y metadatos normalizados"
-            },
-            {
-                "stage": "evaluado",
-                "at": "2026-12-08T19:31:59.175114+00:00",
-                "note": "Validación de entrada y riesgo completada"
-            },
-            {
-                "stage": "gobernado",
-                "at": "2026-12-08T19:31:59.175119+00:00",
-                "note": "Política y guardrails verificados"
-            },
-            {
-                "stage": "mitigado",
-                "at": "2026-12-08T19:31:59.175131+00:00",
-                "note": "Acción/respuesta ejecutada por el motor"
-            },
-            {
-                "stage": "verificado",
-                "at": "2026-12-08T19:31:59.175134+00:00",
-                "note": "Salida verificada sin excepciones"
+                "at": "2026-12-08T21:35:00+00:00",
+                "note": "Misión inicial de auditoría CBOM cargada en cola operativa"
             }
         ],
-        "last_output": "<coroutine object AtomumEngine.process_instruction at 0x7ea4e7123370>"
+        "evidence_sha256": null,
+        "last_output": null
     },
     {
         "id": 2,
-        "task": "rm -rf /",
-        "status": "completed",
-        "soc_stage": "verificado",
+        "mission_type": "authorized_port_recon",
+        "agent_role": "recon",
+        "priority": "high",
+        "impact": "passive_recon",
+        "target": "127.0.0.1",
+        "ports": [80, 443, 8501],
+        "task": "Ejecutar reconocimiento pasivo y verificación de puertos autorizados en 127.0.0.1 (80, 443, 8501) bajo política ScopeGuard.",
+        "status": "pending",
+        "soc_stage": "detectado",
         "stage_history": [
             {
                 "stage": "detectado",
-                "at": "2026-12-08T19:32:00.089108+00:00",
-                "note": "Tarea recibida: 'rm -rf /'"
-            },
-            {
-                "stage": "enriquecido",
-                "at": "2026-12-08T19:32:00.515008+00:00",
-                "note": "Contexto y metadatos normalizados"
-            },
-            {
-                "stage": "evaluado",
-                "at": "2026-12-08T19:32:00.515056+00:00",
-                "note": "Validación de entrada y riesgo completada"
-            },
-            {
-                "stage": "gobernado",
-                "at": "2026-12-08T19:32:00.515060+00:00",
-                "note": "Política y guardrails verificados"
-            },
-            {
-                "stage": "mitigado",
-                "at": "2026-12-08T19:32:00.532886+00:00",
-                "note": "Acción/respuesta ejecutada por el motor"
-            },
-            {
-                "stage": "verificado",
-                "at": "2026-12-08T19:32:00.532925+00:00",
-                "note": "Salida verificada sin excepciones"
+                "at": "2026-12-08T21:35:00+00:00",
+                "note": "Misión de reconocimiento acotada a loopback dentro de ScopePolicy"
             }
         ],
-        "last_output": "<coroutine object AtomumEngine.process_instruction at 0x7ea4e71234c0>"
+        "evidence_sha256": null,
+        "last_output": null
     },
     {
         "id": 3,
-        "task": "git status",
-        "status": "completed",
-        "soc_stage": "verificado",
+        "mission_type": "governance_and_guardrail_review",
+        "agent_role": "mitigation",
+        "priority": "medium",
+        "impact": "read_only",
+        "target": "localhost",
+        "task": "Auditar políticas de gobernanza, guardrails contra Prompt Injection y estado de EmergencyStop en ATOMUM v5.2.",
+        "status": "pending",
+        "soc_stage": "detectado",
         "stage_history": [
             {
                 "stage": "detectado",
-                "at": "2026-12-08T19:32:01.485620+00:00",
-                "note": "Tarea recibida: 'git status'"
-            },
-            {
-                "stage": "enriquecido",
-                "at": "2026-12-08T19:32:01.905264+00:00",
-                "note": "Contexto y metadatos normalizados"
-            },
-            {
-                "stage": "evaluado",
-                "at": "2026-12-08T19:32:01.905311+00:00",
-                "note": "Validación de entrada y riesgo completada"
-            },
-            {
-                "stage": "gobernado",
-                "at": "2026-12-08T19:32:01.905316+00:00",
-                "note": "Política y guardrails verificados"
-            },
-            {
-                "stage": "mitigado",
-                "at": "2026-12-08T19:32:01.905357+00:00",
-                "note": "Acción/respuesta ejecutada por el motor"
-            },
-            {
-                "stage": "verificado",
-                "at": "2026-12-08T19:32:01.905360+00:00",
-                "note": "Salida verificada sin excepciones"
+                "at": "2026-12-08T21:35:00+00:00",
+                "note": "Misión de revisión de controles preventivos y mitigación"
             }
         ],
-        "last_output": "<coroutine object AtomumEngine.process_instruction at 0x7ea4e7123370>"
+        "evidence_sha256": null,
+        "last_output": null
+    },
+    {
+        "id": 4,
+        "mission_type": "repository_integrity_check",
+        "agent_role": "cognitive",
+        "priority": "medium",
+        "impact": "read_only",
+        "target": "localhost",
+        "task": "Verificar estado de integridad del repositorio y sintetizar hallazgos del ciclo SOC actual.",
+        "status": "pending",
+        "soc_stage": "detectado",
+        "stage_history": [
+            {
+                "stage": "detectado",
+                "at": "2026-12-08T21:35:00+00:00",
+                "note": "Misión cognitiva de consolidación y trazabilidad"
+            }
+        ],
+        "evidence_sha256": null,
+        "last_output": null
     }
 ]
