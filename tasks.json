@@ -117,8 +117,8 @@
         "impact": "read_only",
         "target": "localhost",
         "task": "Auditar políticas de gobernanza, guardrails contra Prompt Injection y estado de EmergencyStop en ATOMUM v5.3.",
-        "status": "failed",
-        "soc_stage": "gobernado",
+        "status": "pending",
+        "soc_stage": "detectado",
         "stage_history": [
             {
                 "stage": "detectado",
@@ -127,28 +127,12 @@
             },
             {
                 "stage": "detectado",
-                "at": "2026-12-08T22:17:26.555871+00:00",
-                "note": "Tarea recibida para mitigation: 'Auditar políticas de gobernanza, guardrails contra Prompt Injection y estado de EmergencyStop en ATOMUM v5.3.'"
-            },
-            {
-                "stage": "enriquecido",
-                "at": "2026-12-08T22:17:27.344400+00:00",
-                "note": "Asignado a agente 'mitigation'"
-            },
-            {
-                "stage": "evaluado",
-                "at": "2026-12-08T22:17:27.344459+00:00",
-                "note": "Validación de entrada y riesgo completada"
-            },
-            {
-                "stage": "gobernado",
-                "at": "2026-12-08T22:17:27.344465+00:00",
-                "note": "Política y guardrails verificados"
+                "at": "2026-12-08T22:25:00+00:00",
+                "note": "Reencolada tras corrección de PromptInjectionGuard en AtomumEngine"
             }
         ],
         "evidence_sha256": null,
-        "last_output": null,
-        "error": "'EmergencyStop' object has no attribute 'inspect_text_for_injection'"
+        "last_output": null
     },
     {
         "id": 4,
@@ -158,8 +142,8 @@
         "impact": "read_only",
         "target": "localhost",
         "task": "Verificar estado de integridad del repositorio y sintetizar hallazgos del ciclo SOC actual.",
-        "status": "failed",
-        "soc_stage": "gobernado",
+        "status": "pending",
+        "soc_stage": "detectado",
         "stage_history": [
             {
                 "stage": "detectado",
@@ -168,27 +152,11 @@
             },
             {
                 "stage": "detectado",
-                "at": "2026-12-08T22:17:28.663274+00:00",
-                "note": "Tarea recibida para cognitive: 'Verificar estado de integridad del repositorio y sintetizar hallazgos del ciclo SOC actual.'"
-            },
-            {
-                "stage": "enriquecido",
-                "at": "2026-12-08T22:17:29.473249+00:00",
-                "note": "Asignado a agente 'cognitive'"
-            },
-            {
-                "stage": "evaluado",
-                "at": "2026-12-08T22:17:29.473305+00:00",
-                "note": "Validación de entrada y riesgo completada"
-            },
-            {
-                "stage": "gobernado",
-                "at": "2026-12-08T22:17:29.473311+00:00",
-                "note": "Política y guardrails verificados"
+                "at": "2026-12-08T22:25:00+00:00",
+                "note": "Reencolada tras corrección de PromptInjectionGuard en AtomumEngine"
             }
         ],
         "evidence_sha256": null,
-        "last_output": null,
-        "error": "'EmergencyStop' object has no attribute 'inspect_text_for_injection'"
+        "last_output": null
     }
 ]
