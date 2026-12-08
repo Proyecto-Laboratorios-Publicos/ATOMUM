@@ -1,9 +1,10 @@
 """
 autonomous_loop.py
 ------------------
-Bucle autónomo v5.1 (Totem Engine) para ATOMUM con máquina de estados SOC,
-verificación de guardrails/Prompt Injection, control de parada, resolución
-segura de corrutinas del motor y guardado atómico.
+Bucle autónomo v5.2 (Totem SOC Engine) para ATOMUM:
+- Orquesta roles especialistas (Recon, ThreatIntel/CBOM, Mitigation y Cognitive Engine).
+- Integra GovernanceController (ScopeGuard, EmergencyStop, cadena SHA-256) y ValidatedEvidence.
+- Ejecuta máquina de estados SOC, sanitización contra Prompt Injection y guardado atómico.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from enum import Enum
 import inspect
 import json
 import os
+import re
 import sys
 import time
 from typing import Any, Coroutine, Dict, List, Optional
@@ -22,6 +24,12 @@ from typing import Any, Coroutine, Dict, List, Optional
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from core.engine import AtomumEngine
+from core.governance import (
+    ActionImpact,
+    GovernanceController,
+    ScopePolicy,
+    ValidatedEvidence,
+)
 from memory.context_manager import ContextManager
 from skills.git_ops import GitOperations
 
@@ -31,9 +39,25 @@ except Exception:
     GuardrailViolation = Exception  # type: ignore[assignment]
     PromptInjectionGuard = None  # type: ignore[assignment]
 
+try:
+    from security.cve_cbom import CBOMAnalyzer, OfflineCPERepository
+except Exception:
+    CBOMAnalyzer = None  # type: ignore[assignment]
+    OfflineCPERepository = None  # type: ignore[assignment]
+
+try:
+    from security.port_scanner.detector import HardenedPortDetector
+except Exception:
+    HardenedPortDetector = None  # type: ignore[assignment]
+
+try:
+    from utils.exporter import AuditReportExporter
+except Exception:
+    AuditReportExporter = None  # type: ignore[assignment]
+
 
 class SOCIncidentStage(str, Enum):
-    """Etapas formales del ciclo de vida de un incidente/tarea en ATOMUM SOC v5.0."""
+    """Etapas formales del ciclo de vida de un incidente/tarea en ATOMUM SOC v5.2."""
 
     DETECTADO = "detectado"
     ENRIQUECIDO = "enriquecido"
@@ -41,6 +65,21 @@ class SOCIncidentStage(str, Enum):
     GOBERNADO = "gobernado"
     MITIGADO = "mitigado"
     VERIFICADO = "verificado"
+
+
+class AgentRole(str, Enum):
+    """Roles operativos de los agentes especialistas en el bucle SOC."""
+
+    RECON = "recon"
+    THREAT_INTEL = "threat_intel"
+    MITIGATION = "mitigation"
+    COGNITIVE = "cognitive"
+
+
+_DANGEROUS_PATTERNS = re.compile(
+    r"(?:\brm\s+-rf\b|\bmkfs\b|\bdd\s+if=|\bshutdown\b|\breboot\b|:\(\)\s*\{\s*:\|\:&\s*\};:)",
+    re.IGNORECASE,
+)
 
 
 def _utcnow_iso() -> str:
@@ -70,16 +109,43 @@ def _resolve_instruction(engine: Any, task_desc: str) -> Any:
     return result
 
 
-def add_dynamic_task(tasks: List[Dict[str, Any]], new_task_desc: str) -> Dict[str, Any]:
+def _infer_agent_role(item: Dict[str, Any], task_desc: str) -> AgentRole:
+    """Determina qué agente especialista debe atender la tarea."""
+    explicit_role = str(item.get("agent_role") or item.get("role") or "").strip().lower()
+    for role in AgentRole:
+        if explicit_role == role.value:
+            return role
+
+    lowered = task_desc.lower()
+    if any(kw in lowered for kw in ("cbom", "cve", "cpe", "sbom", "vulnerabilidad", "dependenc")):
+        return AgentRole.THREAT_INTEL
+    if any(kw in lowered for kw in ("puerto", "port", "scan", "escaneo", "recon", "osint", "superficie")):
+        return AgentRole.RECON
+    if any(kw in lowered for kw in ("mitig", "remedi", "hardening", "parche", "contencion")):
+        return AgentRole.MITIGATION
+    return AgentRole.COGNITIVE
+
+
+def add_dynamic_task(
+    tasks: List[Dict[str, Any]],
+    new_task_desc: str,
+    *,
+    agent_role: str = AgentRole.COGNITIVE.value,
+) -> Dict[str, Any]:
     """Permite al sistema inyectar una nueva tarea en caliente a la cola."""
     new_id = max([int(t.get("id", 0) or 0) for t in tasks], default=0) + 1
     new_entry: Dict[str, Any] = {
         "id": new_id,
         "task": new_task_desc,
+        "agent_role": agent_role,
         "status": "pending",
         "soc_stage": SOCIncidentStage.DETECTADO.value,
         "stage_history": [
-            {"stage": SOCIncidentStage.DETECTADO.value, "at": _utcnow_iso(), "source": "dynamic_injector"}
+            {
+                "stage": SOCIncidentStage.DETECTADO.value,
+                "at": _utcnow_iso(),
+                "source": "dynamic_injector",
+            }
         ],
     }
     tasks.append(new_entry)
@@ -102,10 +168,12 @@ def _advance_stage(
         history.append(entry)
 
 
-def _is_emergency_halted(engine: Any) -> Optional[str]:
-    """Verifica si existe un EmergencyStop activo en el motor o entorno."""
+def _is_emergency_halted(engine: Any, governance: GovernanceController) -> Optional[str]:
+    """Verifica si existe un EmergencyStop activo en gobernanza, motor o entorno."""
     if os.getenv("ATOMUM_EMERGENCY_STOP", "").strip().lower() in ("1", "true", "yes", "on"):
         return "Variable ATOMUM_EMERGENCY_STOP activa"
+    if governance.emergency_stop.is_triggered:
+        return governance.emergency_stop.halt_reason or "EmergencyStop activo en GovernanceController"
     for attr_name in ("emergency_stop", "governance"):
         holder = getattr(engine, attr_name, None)
         stop_obj = getattr(holder, "emergency_stop", holder)
@@ -124,18 +192,118 @@ def _atomic_write_json(path: str, data: Any) -> None:
     os.replace(temp_path, path)
 
 
+def _build_default_governance() -> GovernanceController:
+    """Construye un GovernanceController alineado con el alcance del repositorio y localhost."""
+    raw_domains = os.getenv(
+        "ATOMUM_ALLOWED_DOMAINS",
+        "localhost,127.0.0.1,github.com,Proyecto-Laboratorios-Publicos/ATOMUM",
+    )
+    allowed_domains = [d.strip() for d in raw_domains.split(",") if d.strip()]
+    policy = ScopePolicy(
+        allowed_domains=allowed_domains,
+        allowed_cidrs=["127.0.0.0/8", "::1/128"],
+    )
+    return GovernanceController(policy)
+
+
+def _dispatch_specialist_agent(
+    role: AgentRole,
+    item: Dict[str, Any],
+    task_desc: str,
+    engine: AtomumEngine,
+    governance: GovernanceController,
+) -> tuple[str, str]:
+    """Ejecuta la tarea mediante el agente especialista correspondiente y devuelve (source_tool, output)."""
+    target = str(item.get("target") or "localhost").strip()
+
+    if role == AgentRole.THREAT_INTEL and CBOMAnalyzer is not None:
+        try:
+            repo = OfflineCPERepository() if OfflineCPERepository is not None else None
+            analyzer = CBOMAnalyzer(repository=repo) if repo is not None else CBOMAnalyzer()
+            req_path = str(item.get("requirements_file") or "requirements.txt")
+            if os.path.isfile(req_path) and hasattr(analyzer, "analyze_requirements_file"):
+                report = analyzer.analyze_requirements_file(req_path)
+                return "security.cve_cbom", json.dumps(report, ensure_ascii=False, default=str)
+        except Exception as exc:
+            print(f"⚠️ [ThreatIntelAgent] Fallback a motor cognitivo tras aviso en CBOM: {exc}")
+
+    if role == AgentRole.RECON and HardenedPortDetector is not None:
+        decision = governance.authorize_action(
+            actor="recon_agent",
+            action_name="passive_port_probe",
+            impact=ActionImpact.PASSIVE_RECON,
+            host=target,
+        )
+        if not decision.allowed:
+            raise GuardrailViolation(f"Recon bloqueado por gobernanza ({decision.code}): {decision.reason}")
+
+        try:
+            ports = item.get("ports") or [80, 443, 8501]
+            detector = HardenedPortDetector(governance=governance)
+            if hasattr(detector, "scan_ports"):
+                scan_res = detector.scan_ports(target=target, ports=ports)
+                return "security.port_scanner", json.dumps(scan_res, ensure_ascii=False, default=str)
+        except Exception as exc:
+            print(f"⚠️ [ReconAgent] Fallback a motor cognitivo tras aviso en escáner: {exc}")
+
+    # Autorización estándar de lectura/análisis cognitivo
+    decision = governance.authorize_action(
+        actor=f"{role.value}_agent",
+        action_name="execute_soc_directive",
+        impact=ActionImpact.LOW_IMPACT,
+        host="localhost",
+    )
+    if not decision.allowed:
+        raise GuardrailViolation(f"Directiva bloqueada ({decision.code}): {decision.reason}")
+
+    enriched_prompt = f"[ROL SOC: {role.value.upper()}] {task_desc}"
+    output = _resolve_instruction(engine, enriched_prompt)
+    return f"atomum.engine.{role.value}", str(output or "")
+
+
+def _export_cycle_audit(
+    governance: GovernanceController,
+    task_queue: List[Dict[str, Any]],
+) -> None:
+    """Exporta un snapshot forense de auditoría si AuditReportExporter está disponible."""
+    try:
+        os.makedirs("memory", exist_ok=True)
+        chain_ok, chain_msg = governance.verify_audit_chain()
+        payload = {
+            "generated_at": _utcnow_iso(),
+            "audit_chain_valid": chain_ok,
+            "audit_chain_status": chain_msg,
+            "audit_records_count": len(governance.audit_log),
+            "audit_log": json.loads(governance.export_audit_log_json()),
+            "tasks_summary": {
+                "total": len(task_queue),
+                "completed": sum(1 for t in task_queue if t.get("status") == "completed"),
+                "blocked": sum(1 for t in task_queue if t.get("status") == "blocked"),
+                "failed": sum(1 for t in task_queue if t.get("status") == "failed"),
+                "pending": sum(1 for t in task_queue if t.get("status") == "pending"),
+            },
+        }
+        _atomic_write_json("memory/last_soc_audit.json", payload)
+        if AuditReportExporter is not None and hasattr(AuditReportExporter, "export_json"):
+            AuditReportExporter.export_json(payload, "memory/last_soc_audit_report.json")
+    except Exception as exc:
+        print(f"⚠️ [AuditExporter] No se pudo escribir el reporte forense: {exc}")
+
+
 def run_autonomous_cycle(
     tasks_file: str = "tasks.json",
     *,
     sleep_seconds: float = 1.0,
     max_cycles: Optional[int] = None,
+    governance: Optional[GovernanceController] = None,
 ) -> List[Dict[str, Any]]:
     print("=" * 60)
-    print("🔄 INICIANDO BUCLE AUTÓNOMO BLINDADO v5.1 (Totem Engine)")
+    print("🔄 INICIANDO BUCLE AUTÓNOMO BLINDADO v5.2 (Totem SOC Engine)")
     print("=" * 60)
 
     memory = ContextManager()
     engine = AtomumEngine()
+    gov = governance or _build_default_governance()
     _ = GitOperations()
 
     if not os.path.exists(tasks_file):
@@ -158,7 +326,7 @@ def run_autonomous_cycle(
             print(f"⏹️ Límite de ciclos alcanzado ({max_cycles}). Deteniendo bucle de forma segura.")
             break
 
-        halt_reason = _is_emergency_halted(engine)
+        halt_reason = _is_emergency_halted(engine, gov)
         if halt_reason:
             msg = f"Parada de emergencia detectada: {halt_reason}"
             print(f"🛑 [EmergencyStop] {msg}")
@@ -171,23 +339,36 @@ def run_autonomous_cycle(
             continue
 
         task_desc = str(item.get("task") or "").strip()
-        print(f"\n--- [Ciclo Autónomo #{cycle_count}] (Tarea ID: {item.get('id')}) ---")
-        _advance_stage(item, SOCIncidentStage.DETECTADO, f"Tarea recibida: '{task_desc}'")
-        memory.log_event("AUTONOMOUS_CYCLE_START", f"Evaluando tarea: '{task_desc}'")
+        role = _infer_agent_role(item, task_desc)
+        item["agent_role"] = role.value
+
+        print(
+            f"\n--- [Ciclo Autónomo #{cycle_count}] (Tarea ID: {item.get('id')} | Agente: {role.value}) ---"
+        )
+        _advance_stage(item, SOCIncidentStage.DETECTADO, f"Tarea recibida para {role.value}: '{task_desc}'")
+        memory.log_event("AUTONOMOUS_CYCLE_START", f"[{role.value}] Evaluando tarea: '{task_desc}'")
 
         try:
             if not task_desc:
                 raise ValueError("Descripción de tarea vacía.")
 
-            _advance_stage(item, SOCIncidentStage.ENRIQUECIDO, "Contexto y metadatos normalizados")
+            if _DANGEROUS_PATTERNS.search(task_desc):
+                raise GuardrailViolation(f"Comando destructivo bloqueado por seguridad: '{task_desc}'")
+
+            _advance_stage(item, SOCIncidentStage.ENRIQUECIDO, f"Asignado a agente '{role.value}'")
             if PromptInjectionGuard is not None:
                 task_desc = PromptInjectionGuard.sanitize_or_raise(task_desc)
 
             _advance_stage(item, SOCIncidentStage.EVALUADO, "Validación de entrada y riesgo completada")
             _advance_stage(item, SOCIncidentStage.GOBERNADO, "Política y guardrails verificados")
 
-            response_output = _resolve_instruction(engine, task_desc)
-            output_str = str(response_output or "")
+            source_tool, output_str = _dispatch_specialist_agent(
+                role=role,
+                item=item,
+                task_desc=task_desc,
+                engine=engine,
+                governance=gov,
+            )
 
             lowered = output_str.lower()
             if (
@@ -195,6 +376,13 @@ def run_autonomous_cycle(
                 or "bloqueado" in lowered
                 or "guardrailviolation" in lowered
             ):
+                gov.record_execution_result(
+                    actor=f"{role.value}_agent",
+                    action_type=ActionImpact.LOW_IMPACT,
+                    target=str(item.get("target") or "localhost"),
+                    success=False,
+                    error_detail="Bloqueado por guardrails del motor",
+                )
                 memory.log_event(
                     "TASK_REJECTED", f"La tarea '{task_desc}' fue bloqueada por seguridad."
                 )
@@ -202,24 +390,53 @@ def run_autonomous_cycle(
                 item["last_output"] = output_str
                 print(f"🛡️ Ciclo #{cycle_count}: Amenaza neutralizada por guardarraíses.")
             else:
-                _advance_stage(item, SOCIncidentStage.MITIGADO, "Acción/respuesta ejecutada por el motor")
-                _advance_stage(item, SOCIncidentStage.VERIFICADO, "Salida verificada sin excepciones")
+                evidence = ValidatedEvidence(
+                    source_tool=source_tool,
+                    target=str(item.get("target") or "localhost"),
+                    command_or_query=task_desc,
+                    observed_data={"agent_role": role.value, "task_id": item.get("id")},
+                    raw_excerpt=output_str[:1000],
+                )
+                gov.record_execution_result(
+                    actor=f"{role.value}_agent",
+                    action_type=ActionImpact.LOW_IMPACT,
+                    target=evidence.target,
+                    success=True,
+                )
+                _advance_stage(item, SOCIncidentStage.MITIGADO, f"Ejecutado vía {source_tool}")
+                _advance_stage(
+                    item,
+                    SOCIncidentStage.VERIFICADO,
+                    f"Evidencia sellada SHA-256: {evidence.evidence_sha256[:16]}...",
+                )
                 memory.log_event(
-                    "TASK_EXECUTED", f"La tarea '{task_desc}' fue aprobada y ejecutada."
+                    "TASK_EXECUTED",
+                    f"[{role.value}] Tarea ejecutada (SHA-256: {evidence.evidence_sha256[:12]}): '{task_desc}'",
                 )
                 item["status"] = "completed"
+                item["evidence_sha256"] = evidence.evidence_sha256
+                item["source_tool"] = source_tool
                 item["last_output"] = output_str
-                print(f"✨ Ciclo #{cycle_count} completado con éxito (etapa: {item['soc_stage']}).")
+                print(
+                    f"✨ Ciclo #{cycle_count} completado con éxito (etapa: {item['soc_stage']} | SHA-256: {evidence.evidence_sha256[:12]})."
+                )
                 print(f"💬 Resultado:\n{output_str}\n")
 
                 if "git status" in lowered and not any(
                     t.get("task") == "git log -n 1" for t in task_queue
                 ):
-                    add_dynamic_task(task_queue, "git log -n 1")
+                    add_dynamic_task(task_queue, "git log -n 1", agent_role=AgentRole.COGNITIVE.value)
 
         except GuardrailViolation as sec_err:
             err_msg = f"Bloqueo por guardrail en tarea '{task_desc}': {sec_err}"
             print(f"🛡️ [Guardrail Block] {err_msg}")
+            gov.record_execution_result(
+                actor=f"{role.value}_agent",
+                action_type=ActionImpact.LOW_IMPACT,
+                target=str(item.get("target") or "localhost"),
+                success=False,
+                error_detail=str(sec_err),
+            )
             memory.log_event("TASK_REJECTED", err_msg)
             item["status"] = "blocked"
             item["error"] = str(sec_err)
@@ -227,6 +444,13 @@ def run_autonomous_cycle(
         except Exception as task_error:
             error_msg = f"Fallo crítico ejecutando la tarea '{task_desc}': {task_error}"
             print(f"❌ [Autonomous Error] {error_msg}")
+            gov.record_execution_result(
+                actor=f"{role.value}_agent",
+                action_type=ActionImpact.LOW_IMPACT,
+                target=str(item.get("target") or "localhost"),
+                success=False,
+                error_detail=str(task_error),
+            )
             memory.log_event("TASK_EXCEPTION", error_msg)
             item["status"] = "failed"
             item["error"] = str(task_error)
@@ -237,10 +461,13 @@ def run_autonomous_cycle(
         if sleep_seconds > 0:
             time.sleep(sleep_seconds)
 
+    _export_cycle_audit(gov, task_queue)
+
     try:
         _atomic_write_json(tasks_file, task_queue)
+        chain_ok, chain_msg = gov.verify_audit_chain()
         print("\n" + "=" * 60)
-        print("🏁 BUCLE AUTÓNOMO v5.1 COMPLETADO. Memoria y estados sincronizados.")
+        print(f"🏁 BUCLE AUTÓNOMO v5.2 COMPLETADO. Cadena SHA-256: {chain_msg}")
         print("=" * 60)
     except Exception as e:
         print(f"❌ [Error] No se pudo guardar la cola de tareas actualizada: {e}")
