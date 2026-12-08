@@ -1,6 +1,6 @@
 # 🤖 ATOMUM: Sistema Multi-Agente Autónomo & Auditoría de Seguridad
 
-🚀 **[Abrir ATOMUM — Centro de Control Autónomo en Streamlit](https://atomum-4q6wztkaf77phzygcghzbl.streamlit.app/)**
+🚀 **[Abrir ATOMUM — Centro de Control Autónomo en Streamlit](https://atomum.streamlit.app)**
 
 Plataforma modular de ingeniería de IA y ciberseguridad ofensiva/defensiva diseñada para ejecutar directivas técnicas, coordinar agentes especialistas en un SOC autónomo, gestionar ciclos controlados de auto-mejora de código mediante Pull Requests en GitHub y realizar auditorías de red, TLS/PQC y CBOM desde un panel operativo en tiempo real.
 
