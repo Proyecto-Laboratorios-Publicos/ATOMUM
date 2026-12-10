@@ -1,59 +1,85 @@
-"""
-Interfaz visual para el Escáner de Puertos TCP de ATOMUM con Banner Grabbing,
+"""Interfaz visual para el Escáner de Puertos TCP de ATOMUM con Banner Grabbing,
 reconocimiento OSINT pasivo (DNS/crt.sh), correlación de CVEs, auditoría TLS/Post-Cuántica (CBOM),
-higiene HTTP/cabeceras de seguridad, Resumen Ejecutivo con IA (Gemini) y Exportación Multiformato.
+higiene HTTP/cabeceras de seguridad, correlación MITRE ATT&CK en memoria,
+Resumen Ejecutivo con IA (Gemini) y Exportación Multiformato.
 """
 
+from __future__ import annotations
+
 import asyncio
+from datetime import datetime
 import html
 import io
 import json
 import os
 import re
 import socket
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import pandas as pd
 import streamlit as st
+
 from config.settings import settings
+from security.mitigation import MitigationEngine
+from security.mitre import MitreTechnique, SecurityAnalyzer
 from security.port_scanner.core import BannerResult, PortResult, PortScanner
 from security.port_scanner.osint_recon import PassiveOSINTRecon
-from security.port_scanner.utils import parse_port_range, validate_target
+from security.port_scanner.utils import (
+    get_scan_mitre_techniques,
+    parse_port_range,
+    validate_target,
+)
 from security.port_scanner.web_hygiene import WebHygieneAuditor
 
 
 def call_gemini_api(prompt: str) -> str:
     """Ejecuta la inferencia utilizando la API de Google Gemini para el informe del escáner."""
-    api_key = os.getenv("GEMINI_API_KEY", "")
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         return "⚠️ `GEMINI_API_KEY` no configurada. No se puede generar el informe con IA."
     try:
         from google import genai
 
         client = genai.Client(api_key=api_key)
-
+        model_name = getattr(settings, "MODEL_NAME", None) or "gemini-2.5-flash"
         response = client.models.generate_content(
-            model=getattr(settings, "MODEL_NAME"),
+            model=model_name,
             contents=prompt,
         )
-        return response.text
+        return response.text or "⚠️ Gemini API devolvió una respuesta vacía."
     except Exception as exc:
         return f"⚠️ Error al conectar con Gemini API: {exc}"
 
 
-HIGH_RISK_PORTS = {21, 22, 23, 445, 1433, 3389, 6379, 27017}
-MEDIUM_RISK_PORTS = {80, 443, 3000, 3001, 3306, 5432, 8000, 8080, 8443, 9443}
-INFRASTRUCTURE_PORTS = {53}
+HIGH_RISK_PORTS: set[int] = {21, 22, 23, 445, 1433, 3389, 6379, 27017}
+MEDIUM_RISK_PORTS: set[int] = {80, 443, 3000, 3001, 3306, 5432, 8000, 8080, 8443, 9443}
+INFRASTRUCTURE_PORTS: set[int] = {53}
 TOP_COMMON_PORTS = (
     "21,22,23,25,53,80,110,135,139,143,443,445,465,587,636,993,995,"
     "1433,1521,2049,2375,2376,3000,3001,3306,3389,5000,5432,5601,5900,"
     "6379,7001,8000,8008,8080,8081,8443,8888,9000,9090,9200,9443,27017"
 )
 
+_SESSION_KEYS_TO_RESET = (
+    "scanner_last_results",
+    "scanner_last_cbom",
+    "scanner_last_tls_audits",
+    "scanner_last_osint",
+    "scanner_last_hygiene",
+    "scanner_last_mitre_summary",
+    "scanner_last_target",
+    "scanner_last_elapsed",
+    "scanner_last_ai_report",
+)
+
+
+def _clear_previous_scan_state() -> None:
+    for key in _SESSION_KEYS_TO_RESET:
+        st.session_state.pop(key, None)
+
 
 def _classify_risk(port: int, vulns_text: str, banner_text: str = "") -> str:
-    """Clasifica el riesgo combinando exposición por puerto, evidencia en capa 7, CVEs y postura TLS/PQC."""
+    """Clasifica el riesgo combinando exposición por puerto, evidencia en capa 7, CVEs y TLS/PQC."""
     vulns_upper = vulns_text.upper()
     banner_clean = (banner_text or "").strip()
 
@@ -73,7 +99,6 @@ def _classify_risk(port: int, vulns_text: str, banner_text: str = "") -> str:
     if port in HIGH_RISK_PORTS or any(token in vulns_upper for token in high_tokens):
         return "🔴 Alto"
 
-    # Puertos de infraestructura estándar (ej. DNS 53) sin hallazgos críticos ni transferencia de zona abierta
     if port in INFRASTRUCTURE_PORTS:
         return "🟢 Bajo"
 
@@ -98,6 +123,25 @@ def _classify_risk(port: int, vulns_text: str, banner_text: str = "") -> str:
     return "🟢 Bajo"
 
 
+def _infer_port_mitre_ids(port: int, vulns_text: str) -> list[str]:
+    """Asocia técnicas MITRE ATT&CK en memoria a un hallazgo de puerto abierto."""
+    vulns_upper = vulns_text.upper()
+    ids: list[str] = [MitreTechnique.NETWORK_SERVICE_DISCOVERY.id]
+
+    if "CVE-" in vulns_upper or port in {80, 443, 8080, 8443, 3000, 5000, 8000}:
+        ids.append(MitreTechnique.EXPLOIT_PUBLIC_FACING_APPLICATION.id)
+    if any(tok in vulns_upper for tok in ("CERT_EXPIRED", "SELF_SIGNED_CERT", "MITM", "WEAK_RSA")):
+        ids.append(MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id)
+    if any(tok in vulns_upper for tok in ("DEPRECATED_TLS", "WEAK_TLS", "WEAK_CIPHER", "NO_PQC")):
+        ids.append(MitreTechnique.WEAKEN_ENCRYPTION.id)
+
+    deduped: list[str] = []
+    for tech_id in ids:
+        if tech_id not in deduped:
+            deduped.append(tech_id)
+    return deduped
+
+
 def _clean_risk_label(risk_value: str) -> str:
     """Normaliza la etiqueta de riesgo eliminando emojis decorativos."""
     return (
@@ -120,9 +164,7 @@ def _format_pqc_badge(pqc_ready: bool, risk_level: str) -> str:
 
 def _safe_filename_part(value: str) -> str:
     """Genera un segmento seguro para nombres de archivos descargables."""
-    cleaned = re.sub(
-        r"[^A-Za-z0-9._-]+", "_", (value or "target").strip()
-    )
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (value or "target").strip())
     return cleaned.strip("._") or "target"
 
 
@@ -143,8 +185,10 @@ def _normalize_report_line(line_text: str) -> str:
     return cleaned.strip()
 
 
-def _extract_tls_common_name(tls_audits: List[Dict[str, Any]], fallback_host: str) -> Optional[str]:
-    """Extrae el Common Name (CN) del certificado TLS para usarlo como vhost alternativo si el raíz da 404."""
+def _extract_tls_common_name(
+    tls_audits: list[dict[str, Any]], fallback_host: str
+) -> str | None:
+    """Extrae el Common Name (CN) del certificado TLS para usarlo como vhost alternativo."""
     for audit in tls_audits:
         subject = str(audit.get("subject") or "")
         cn_match = re.search(r"CN=([^,/\s]+)", subject)
@@ -155,9 +199,9 @@ def _extract_tls_common_name(tls_audits: List[Dict[str, Any]], fallback_host: st
     return None
 
 
-def _build_web_hygiene_rows(hygiene_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _build_web_hygiene_rows(hygiene_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Convierte hallazgos de WebHygieneFinding en filas limpias para tablas y reportes."""
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for item in hygiene_items:
         scheme = str(item.get("scheme", "http")).upper()
         port = item.get("port", "")
@@ -165,14 +209,17 @@ def _build_web_hygiene_rows(hygiene_items: List[Dict[str, Any]]) -> List[Dict[st
         missing = item.get("missing_headers") or []
         present = list((item.get("present_headers") or {}).keys())
         notes = item.get("risk_notes") or []
+        mitre_list = item.get("mitre_techniques") or []
 
-        gov_flags: List[str] = []
+        gov_flags: list[str] = []
         if item.get("security_txt_found"):
             gov_flags.append("security.txt OK")
         if item.get("robots_txt_found"):
             gov_flags.append("robots.txt OK")
         if str(item.get("scheme", "")).lower() == "http":
-            gov_flags.append("301/302->HTTPS OK" if item.get("redirects_to_https") else "Sin redirect HTTPS")
+            gov_flags.append(
+                "301/302->HTTPS OK" if item.get("redirects_to_https") else "Sin redirect HTTPS"
+            )
 
         rows.append(
             {
@@ -182,7 +229,97 @@ def _build_web_hygiene_rows(hygiene_items: List[Dict[str, Any]]) -> List[Dict[st
                 "Cabeceras OK": ", ".join(present) if present else "Ninguna clave",
                 "Cabeceras Faltantes": ", ".join(missing) if missing else "Ninguna",
                 "Gobernanza / Redir": " | ".join(gov_flags) if gov_flags else "N/A",
+                "MITRE": ", ".join(mitre_list) if mitre_list else "T1046",
                 "Observaciones": " | ".join(notes) if notes else "Sin observaciones",
+            }
+        )
+    return rows
+
+
+def _build_cbom_table_rows(cbom_assets: list[Any]) -> list[dict[str, Any]]:
+    """Transforma objetos CBOMAsset (o dicts serializados) en filas legibles para UI y reportes."""
+    rows: list[dict[str, Any]] = []
+    for asset in cbom_assets:
+        data = asset.model_dump(mode="json") if hasattr(asset, "model_dump") else dict(asset)
+        key_algo = data.get("key_algorithm") or "N/D"
+        key_bits = data.get("key_bits")
+        key_label = f"{key_algo} ({key_bits}b)" if key_bits else key_algo
+        hints = data.get("remediation_hints") or []
+        flags = data.get("posture_flags") or []
+        mitre_list = data.get("mitre_techniques") or []
+
+        rows.append(
+            {
+                "Activo": data.get("asset_id", "N/D"),
+                "Versión TLS": data.get("tls_version") or "N/D",
+                "Cipher Suite": data.get("cipher_suite") or "N/D",
+                "Clave Pública": key_label,
+                "Grupo KEX / PQC": data.get("key_exchange_group") or "Clásico (Sin ML-KEM)",
+                "Estado PQC": _format_pqc_badge(
+                    bool(data.get("pqc_ready", False)),
+                    str(data.get("quantum_risk_level", "HIGH")),
+                ),
+                "MITRE": ", ".join(mitre_list) if mitre_list else "T1600",
+                "Hallazgos TLS": ", ".join(flags) if flags else "Sin anomalías críticas",
+                "Remediación": " | ".join(hints) if hints else "Mantener monitoreo criptográfico",
+                "SHA-256 CBOM": str(data.get("cbom_sha256", ""))[:16] + "...",
+            }
+        )
+    return sorted(rows, key=lambda x: str(x["Activo"]))
+
+
+def _build_mitre_and_mitigation_preview(
+    target: str,
+    port_results: list[dict[str, Any]],
+    cbom_assets: list[dict[str, Any]],
+    hygiene_items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Construye en memoria el resumen MITRE y planes de mitigación sin archivos satélite."""
+    analyzer = SecurityAnalyzer()
+    engine = MitigationEngine()
+    collected_techs: list[str] = []
+    tech_context_map: dict[str, dict[str, Any]] = {}
+
+    for row in port_results:
+        for tech_id in _infer_port_mitre_ids(int(row["Puerto"]), str(row.get("CVEs / Riesgos", ""))):
+            if tech_id not in collected_techs:
+                collected_techs.append(tech_id)
+                tech_context_map[tech_id] = {
+                    "target": target,
+                    "port": int(row["Puerto"]),
+                    "service": row.get("Servicio"),
+                }
+
+    for h_item in hygiene_items:
+        for tech_id in h_item.get("mitre_techniques") or []:
+            norm = str(tech_id).strip().upper()
+            if norm and norm not in collected_techs:
+                collected_techs.append(norm)
+                tech_context_map[norm] = {
+                    "target": h_item.get("audited_host") or target,
+                    "port": h_item.get("port"),
+                }
+
+    for asset in cbom_assets:
+        for tech_id in asset.get("mitre_techniques") or []:
+            norm = str(tech_id).strip().upper()
+            if norm and norm not in collected_techs:
+                collected_techs.append(norm)
+                tech_context_map[norm] = {
+                    "target": asset.get("target") or target,
+                    "port": asset.get("port"),
+                }
+
+    rows: list[dict[str, Any]] = []
+    for tech_id in collected_techs:
+        analysis = analyzer.analyze_event(tech_id)
+        plan = engine.build_plan(tech_id, context=tech_context_map.get(tech_id))
+        rows.append(
+            {
+                "Técnica": f"{tech_id} - {analysis.get('technique_name') or 'Técnica Observada'}",
+                "Tácticas": ", ".join(analysis.get("tactics") or []) or (plan.tactic or "N/D"),
+                "Acción Sugerida": plan.action,
+                "Verificación": plan.verification_step,
             }
         )
     return rows
@@ -191,16 +328,18 @@ def _build_web_hygiene_rows(hygiene_items: List[Dict[str, Any]]) -> List[Dict[st
 def _build_docx_bytes(
     target: str,
     elapsed: float,
-    results: List[Dict[str, Any]],
+    results: list[dict[str, Any]],
     ai_report: str,
-    cbom_rows: Optional[List[Dict[str, Any]]] = None,
-    hygiene_rows: Optional[List[Dict[str, Any]]] = None,
-    osint_data: Optional[Dict[str, Any]] = None,
+    cbom_rows: list[dict[str, Any]] | None = None,
+    hygiene_rows: list[dict[str, Any]] | None = None,
+    osint_data: dict[str, Any] | None = None,
+    mitre_rows: list[dict[str, Any]] | None = None,
 ) -> bytes:
     from docx import Document
 
     cbom_rows = cbom_rows or []
     hygiene_rows = hygiene_rows or []
+    mitre_rows = mitre_rows or []
     doc = Document()
     doc.add_heading(f"Reporte de Auditoría ATOMUM: {target}", 0)
     doc.add_paragraph(
@@ -208,12 +347,14 @@ def _build_docx_bytes(
     )
     doc.add_paragraph(f"Tiempo de escaneo: {elapsed:.2f} segundos")
 
-    if osint_data and (osint_data.get("subdomains") or osint_data.get("osint_notes") or osint_data.get("dns_records")):
+    if osint_data and (
+        osint_data.get("subdomains") or osint_data.get("osint_notes") or osint_data.get("dns_records")
+    ):
         doc.add_heading("Reconocimiento OSINT Pasivo (DNS & Certificate Transparency)", level=1)
         subs = osint_data.get("subdomains") or []
         if subs:
             doc.add_paragraph(f"Subdominios descubiertos (CT): {', '.join(subs[:25])}")
-        for note in (osint_data.get("osint_notes") or []):
+        for note in osint_data.get("osint_notes") or []:
             doc.add_paragraph(f"Nota OSINT: {note}", style="List Bullet")
 
     doc.add_heading("Hallazgos de Puertos Abiertos", level=1)
@@ -250,6 +391,15 @@ def _build_docx_bytes(
                 style="List Bullet",
             )
 
+    if mitre_rows:
+        doc.add_heading("Correlación MITRE ATT&CK y Planes de Mitigación", level=1)
+        for m_row in mitre_rows:
+            doc.add_paragraph(
+                f"Técnica: {m_row.get('Técnica')} | Tácticas: {m_row.get('Tácticas')} | "
+                f"Acción: {m_row.get('Acción Sugerida')}",
+                style="List Bullet",
+            )
+
     if ai_report:
         doc.add_heading("Informe Ejecutivo y Hardening (Gemini AI)", level=1)
         for line_text in ai_report.split("\n"):
@@ -257,9 +407,7 @@ def _build_docx_bytes(
             if not stripped:
                 continue
             if stripped.startswith("|"):
-                parts = [
-                    p.strip() for p in stripped.split("|") if p.strip()
-                ]
+                parts = [p.strip() for p in stripped.split("|") if p.strip()]
                 if (
                     len(parts) >= 4
                     and "Prioridad" not in parts[0]
@@ -274,20 +422,11 @@ def _build_docx_bytes(
                 continue
             if any(
                 cleaned_text.startswith(prefix)
-                for prefix in (
-                    "1.",
-                    "2.",
-                    "3.",
-                    "4.",
-                    "5.",
-                    "Conclusión",
-                )
+                for prefix in ("1.", "2.", "3.", "4.", "5.", "Conclusión")
             ):
                 doc.add_heading(cleaned_text, level=2)
             elif cleaned_text.startswith(("-", "•")):
-                doc.add_paragraph(
-                    cleaned_text.lstrip("- •"), style="List Bullet"
-                )
+                doc.add_paragraph(cleaned_text.lstrip("- •"), style="List Bullet")
             else:
                 doc.add_paragraph(cleaned_text)
 
@@ -300,10 +439,10 @@ def _build_docx_bytes(
 def _build_pdf_bytes(
     target: str,
     elapsed: float,
-    results: List[Dict[str, Any]],
+    results: list[dict[str, Any]],
     ai_report: str,
-    cbom_rows: Optional[List[Dict[str, Any]]] = None,
-    hygiene_rows: Optional[List[Dict[str, Any]]] = None,
+    cbom_rows: list[dict[str, Any]] | None = None,
+    hygiene_rows: list[dict[str, Any]] | None = None,
 ) -> bytes:
     from fpdf import FPDF
 
@@ -317,9 +456,7 @@ def _build_pdf_bytes(
     pdf.cell(
         190,
         10,
-        f"ATOMUM Security Audit: {target}".encode(
-            "latin-1", "replace"
-        ).decode("latin-1"),
+        f"ATOMUM Security Audit: {target}".encode("latin-1", "replace").decode("latin-1"),
         ln=True,
     )
     pdf.set_font("Arial", "", 10)
@@ -337,7 +474,10 @@ def _build_pdf_bytes(
     for r in results:
         clean_risk = _clean_risk_label(str(r["Riesgo"])).upper()
         lat = f" | {r['Latencia (ms)']}ms" if "Latencia (ms)" in r else ""
-        line = f"Port: {r['Puerto']} | Serv: {r['Servicio']} | OS: {r['SO Estimado']}{lat} | Risk: [{clean_risk}]"
+        line = (
+            f"Port: {r['Puerto']} | Serv: {r['Servicio']} | OS: {r['SO Estimado']}{lat} | "
+            f"Risk: [{clean_risk}]"
+        )
         safe_line = line.encode("latin-1", "replace").decode("latin-1")
         pdf.cell(190, 6, safe_line, ln=True)
 
@@ -377,15 +517,15 @@ def _build_pdf_bytes(
         for line_text in ai_report.split("\n"):
             stripped = line_text.strip()
             if stripped.startswith("|"):
-                parts = [
-                    p.strip() for p in stripped.split("|") if p.strip()
-                ]
+                parts = [p.strip() for p in stripped.split("|") if p.strip()]
                 if (
                     len(parts) >= 4
                     and "Prioridad" not in parts[0]
                     and "---" not in parts[0]
                 ):
-                    raw_line = f"- [{parts[0]}] {parts[1]} (Resp: {parts[2]} | Plazo: {parts[3]})"
+                    raw_line = (
+                        f"- [{parts[0]}] {parts[1]} (Resp: {parts[2]} | Plazo: {parts[3]})"
+                    )
                 else:
                     continue
             else:
@@ -404,10 +544,10 @@ def _build_pdf_bytes(
 def _build_html_report(
     target: str,
     elapsed: float,
-    results: List[Dict[str, Any]],
+    results: list[dict[str, Any]],
     ai_report: str,
-    cbom_rows: Optional[List[Dict[str, Any]]] = None,
-    hygiene_rows: Optional[List[Dict[str, Any]]] = None,
+    cbom_rows: list[dict[str, Any]] | None = None,
+    hygiene_rows: list[dict[str, Any]] | None = None,
 ) -> str:
     cbom_rows = cbom_rows or []
     hygiene_rows = hygiene_rows or []
@@ -447,7 +587,11 @@ def _build_html_report(
         safe_banner = html.escape(str(r["Banner / Versión"]), quote=True)
         safe_vulns = html.escape(str(r["CVEs / Riesgos"]), quote=True)
         lat_val = r.get("Latencia (ms)")
-        lat_html = f" | Latencia: {html.escape(str(lat_val), quote=True)} ms" if lat_val is not None else ""
+        lat_html = (
+            f" | Latencia: {html.escape(str(lat_val), quote=True)} ms"
+            if lat_val is not None
+            else ""
+        )
 
         port_cards_html += (
             f'<div class="port-card">'
@@ -557,8 +701,8 @@ def _build_html_report(
 <title>Reporte de Auditoría ATOMUM: {safe_target}</title>
 <style>
 :root {{
-    --bg-main: #0d1117; --bg-card: #161b22; --bg-hover: #21262d; 
-    --border-color: #30363d; --text-main: #c9d1d9; --text-muted: #8b949e; 
+    --bg-main: #0d1117; --bg-card: #161b22; --bg-hover: #21262d;
+    --border-color: #30363d; --text-main: #c9d1d9; --text-muted: #8b949e;
     --accent-blue: #58a6ff; --risk-high: #f85149; --risk-med: #d29922; --risk-low: #3fb950;
 }}
 body {{
@@ -681,34 +825,13 @@ ATOMUM Modular Core v5.3 &bull; Motor Activo: Gemini AI Engine &bull; Auditoría
 </html>"""
 
 
-def _build_cbom_table_rows(cbom_assets: List[Any]) -> List[Dict[str, Any]]:
-    """Transforma objetos CBOMAsset (o dicts serializados) en filas legibles para UI y reportes."""
-    rows: List[Dict[str, Any]] = []
-    for asset in cbom_assets:
-        data = asset.model_dump(mode="json") if hasattr(asset, "model_dump") else dict(asset)
-        key_algo = data.get("key_algorithm") or "N/D"
-        key_bits = data.get("key_bits")
-        key_label = f"{key_algo} ({key_bits}b)" if key_bits else key_algo
-        hints = data.get("remediation_hints") or []
-        flags = data.get("posture_flags") or []
-
-        rows.append(
-            {
-                "Activo": data.get("asset_id", "N/D"),
-                "Versión TLS": data.get("tls_version") or "N/D",
-                "Cipher Suite": data.get("cipher_suite") or "N/D",
-                "Clave Pública": key_label,
-                "Grupo KEX / PQC": data.get("key_exchange_group") or "Clásico (Sin ML-KEM)",
-                "Estado PQC": _format_pqc_badge(
-                    bool(data.get("pqc_ready", False)),
-                    str(data.get("quantum_risk_level", "HIGH")),
-                ),
-                "Hallazgos TLS": ", ".join(flags) if flags else "Sin anomalías críticas",
-                "Remediación": " | ".join(hints) if hints else "Mantener monitoreo criptográfico",
-                "SHA-256 CBOM": str(data.get("cbom_sha256", ""))[:16] + "...",
-            }
-        )
-    return sorted(rows, key=lambda x: str(x["Activo"]))
+def _run_async_coro(coro: Any) -> Any:
+    """Ejecuta una corrutina de forma aislada asegurando el cierre del event loop."""
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
 
 
 def render_port_scanner_tab() -> None:
@@ -717,7 +840,8 @@ def render_port_scanner_tab() -> None:
     )
     st.markdown(
         "Auditoría asíncrona TCP con reconocimiento OSINT pasivo, sonda adaptativa HTTP/TLS, "
-        "higiene web, inspección PQC (ML-KEM/Kyber), inventario CBOM y análisis ejecutivo con IA."
+        "higiene web, inspección PQC (ML-KEM/Kyber), inventario CBOM, correlación MITRE en memoria "
+        "y análisis ejecutivo con IA."
     )
 
     with st.form("port_scanner_form"):
@@ -772,9 +896,7 @@ def render_port_scanner_tab() -> None:
     if submitted:
         raw_target = target_input.strip()
         if not raw_target:
-            st.error(
-                "❌ Debes especificar un objetivo válido (IP o Dominio)."
-            )
+            st.error("❌ Debes especificar un objetivo válido (IP o Dominio).")
             return
 
         is_valid, resolved_or_error = validate_target(raw_target)
@@ -782,10 +904,10 @@ def render_port_scanner_tab() -> None:
             st.error(f"❌ Objetivo bloqueado por seguridad: {resolved_or_error}")
             return
 
-        with st.spinner(
-            "🌐 Resolviendo registros DNS y metadatos del objetivo..."
-        ):
-            dns_info: Dict[str, Any] = {}
+        _clear_previous_scan_state()
+
+        with st.spinner("🌐 Resolviendo registros DNS y metadatos del objetivo..."):
+            dns_info: dict[str, Any] = {}
             try:
                 ip_info = socket.gethostbyname_ex(raw_target)
                 dns_info["Canonical Name"] = ip_info[0]
@@ -801,12 +923,8 @@ def render_port_scanner_tab() -> None:
                 f"**Objetivo Ingresado:** `{raw_target}`\n\n**IP Principal Resuelta:** `{resolved_or_error}`"
             )
         with col_dns2:
-            aliases_str = (
-                ", ".join(dns_info.get("Aliases", [])) or "Ninguno"
-            )
-            ips_str = ", ".join(
-                dns_info.get("IPs Asociadas", [resolved_or_error])
-            )
+            aliases_str = ", ".join(dns_info.get("Aliases", [])) or "Ninguno"
+            ips_str = ", ".join(dns_info.get("IPs Asociadas", [resolved_or_error]))
             st.markdown(
                 f"**Aliases / CNAME:** `{aliases_str}`\n\n**Todas las IPs:** `{ips_str}`"
             )
@@ -831,7 +949,7 @@ def render_port_scanner_tab() -> None:
             st.warning(
                 f"🦁 Modo Animal activado: barrido completo de 65.535 puertos con concurrencia reducida "
                 f"({effective_concurrency}) y timeout extendido ({effective_timeout}s). "
-                f"Este proceso demorará varios minutos."
+                "Este proceso demorará varios minutos."
             )
         else:
             effective_concurrency = concurrency
@@ -848,7 +966,7 @@ def render_port_scanner_tab() -> None:
         progress_bar = st.progress(0)
         status_text = st.empty()
 
-        open_ports_data: List[Dict[str, Any]] = []
+        open_ports_data: list[dict[str, Any]] = []
         scanned_count = 0
 
         def update_progress() -> None:
@@ -858,20 +976,17 @@ def render_port_scanner_tab() -> None:
                 scanned_count % max(1, total_ports // 100) == 0
                 or scanned_count == total_ports
             ):
-                progress_bar.progress(
-                    min(scanned_count / total_ports, 1.0)
-                )
+                progress_bar.progress(min(scanned_count / total_ports, 1.0))
                 status_text.text(
                     f"Progreso: {scanned_count}/{total_ports} puertos evaluados..."
                 )
 
         def handle_open(result: BannerResult) -> None:
             _host, port, _is_open, banner, service, os_guess, vulns = result
-            vulns_str = (
-                vulns if isinstance(vulns, str) else ", ".join(vulns)
-            )
+            vulns_str = vulns if isinstance(vulns, str) else ", ".join(vulns)
             banner_clean = banner or "Desconocido"
             risk = _classify_risk(port, vulns_str, banner_clean)
+            mitre_ids = _infer_port_mitre_ids(port, vulns_str)
             open_ports_data.append(
                 {
                     "Puerto": port,
@@ -879,6 +994,7 @@ def render_port_scanner_tab() -> None:
                     "Servicio": service,
                     "SO Estimado": os_guess,
                     "Riesgo": risk,
+                    "MITRE": ", ".join(mitre_ids),
                     "Banner / Versión": banner_clean,
                     "CVEs / Riesgos": vulns_str,
                 }
@@ -895,51 +1011,43 @@ def render_port_scanner_tab() -> None:
             on_close=handle_close,
         )
 
-        osint_payload: Dict[str, Any] = {}
-        hygiene_payload: List[Dict[str, Any]] = []
+        osint_payload: dict[str, Any] = {}
+        hygiene_payload: list[dict[str, Any]] = []
 
         start_time = datetime.now()
         with st.spinner(
             "🔍 Ejecutando reconocimiento OSINT, escaneo asíncrono, higiene web y auditoría PQC..."
         ):
             try:
-                new_loop = asyncio.new_event_loop()
-                try:
-                    if enable_osint_hygiene:
-                        osint_recon = PassiveOSINTRecon(timeout=4.0, include_ct=True)
-                        osint_res = new_loop.run_until_complete(osint_recon.collect(raw_target))
-                        osint_payload = osint_res.to_dict()
+                if enable_osint_hygiene:
+                    osint_recon = PassiveOSINTRecon(timeout=4.0, include_ct=True)
+                    osint_res = _run_async_coro(osint_recon.collect(raw_target))
+                    osint_payload = osint_res.to_dict()
 
-                    new_loop.run_until_complete(
-                        scanner.scan_ports(resolved_or_error, ports_list)
+                _run_async_coro(scanner.scan_ports(resolved_or_error, ports_list))
+
+                if enable_osint_hygiene and open_ports_data:
+                    open_port_nums = [int(r["Puerto"]) for r in open_ports_data]
+                    tls_port_nums = [
+                        int(a.get("port"))
+                        for a in scanner.last_tls_audits
+                        if a.get("port") is not None
+                    ]
+                    cert_cn_vhost = _extract_tls_common_name(
+                        scanner.last_tls_audits, raw_target
                     )
-
-                    if enable_osint_hygiene and open_ports_data:
-                        open_port_nums = [int(r["Puerto"]) for r in open_ports_data]
-                        tls_port_nums = [
-                            int(a.get("port"))
-                            for a in scanner.last_tls_audits
-                            if a.get("port") is not None
-                        ]
-                        cert_cn_vhost = _extract_tls_common_name(
-                            scanner.last_tls_audits, raw_target
+                    hygiene_auditor = WebHygieneAuditor(timeout=3.5)
+                    hygiene_res = _run_async_coro(
+                        hygiene_auditor.audit_ports(
+                            host=raw_target,
+                            open_ports=open_port_nums,
+                            tls_ports_detected=tls_port_nums,
+                            fallback_vhost=cert_cn_vhost,
                         )
-                        hygiene_auditor = WebHygieneAuditor(timeout=3.5)
-                        hygiene_res = new_loop.run_until_complete(
-                            hygiene_auditor.audit_ports(
-                                host=raw_target,
-                                open_ports=open_port_nums,
-                                tls_ports_detected=tls_port_nums,
-                                fallback_vhost=cert_cn_vhost,
-                            )
-                        )
-                        hygiene_payload = [h.to_dict() for h in hygiene_res]
-                finally:
-                    new_loop.close()
+                    )
+                    hygiene_payload = [h.to_dict() for h in hygiene_res]
             except Exception as ex:
-                st.error(
-                    f"❌ Error crítico durante la ejecución del escáner: {ex}"
-                )
+                st.error(f"❌ Error crítico durante la ejecución del escáner: {ex}")
                 return
 
         port_metrics = getattr(scanner, "last_port_metrics", {})
@@ -948,33 +1056,35 @@ def render_port_scanner_tab() -> None:
             if "latency_ms" in m:
                 row["Latencia (ms)"] = m["latency_ms"]
 
+        cbom_serialized = [
+            asset.model_dump(mode="json") for asset in scanner.last_cbom_assets
+        ]
+        mitre_summary_rows = _build_mitre_and_mitigation_preview(
+            target=raw_target,
+            port_results=open_ports_data,
+            cbom_assets=cbom_serialized,
+            hygiene_items=hygiene_payload,
+        )
+
         elapsed = (datetime.now() - start_time).total_seconds()
         st.session_state["scanner_last_results"] = sorted(
             open_ports_data, key=lambda x: x["Puerto"]
         )
-        st.session_state["scanner_last_cbom"] = [
-            asset.model_dump(mode="json") for asset in scanner.last_cbom_assets
-        ]
+        st.session_state["scanner_last_cbom"] = cbom_serialized
         st.session_state["scanner_last_tls_audits"] = list(scanner.last_tls_audits)
         st.session_state["scanner_last_osint"] = osint_payload
         st.session_state["scanner_last_hygiene"] = hygiene_payload
+        st.session_state["scanner_last_mitre_summary"] = mitre_summary_rows
         st.session_state["scanner_last_target"] = raw_target
         st.session_state["scanner_last_elapsed"] = elapsed
-        if "scanner_last_ai_report" in st.session_state:
-            del st.session_state["scanner_last_ai_report"]
 
     if "scanner_last_results" in st.session_state:
-        results: List[Dict[str, Any]] = st.session_state[
-            "scanner_last_results"
-        ]
-        cbom_raw: List[Dict[str, Any]] = st.session_state.get(
-            "scanner_last_cbom", []
-        )
-        osint_data: Dict[str, Any] = st.session_state.get(
-            "scanner_last_osint", {}
-        )
-        hygiene_raw: List[Dict[str, Any]] = st.session_state.get(
-            "scanner_last_hygiene", []
+        results: list[dict[str, Any]] = st.session_state["scanner_last_results"]
+        cbom_raw: list[dict[str, Any]] = st.session_state.get("scanner_last_cbom", [])
+        osint_data: dict[str, Any] = st.session_state.get("scanner_last_osint", {})
+        hygiene_raw: list[dict[str, Any]] = st.session_state.get("scanner_last_hygiene", [])
+        mitre_summary_rows: list[dict[str, Any]] = st.session_state.get(
+            "scanner_last_mitre_summary", []
         )
         last_target: str = st.session_state.get("scanner_last_target", "")
         elapsed: float = st.session_state.get("scanner_last_elapsed", 0.0)
@@ -990,7 +1100,10 @@ def render_port_scanner_tab() -> None:
             or osint_data.get("dns_records")
             or osint_data.get("ct_error")
         ):
-            with st.expander("🕵️ Reconocimiento OSINT Pasivo (DNS & Certificate Transparency)", expanded=False):
+            with st.expander(
+                "🕵️ Reconocimiento OSINT Pasivo (DNS & Certificate Transparency)",
+                expanded=False,
+            ):
                 subs = osint_data.get("subdomains") or []
                 issuers = osint_data.get("recent_issuers") or []
                 notes = osint_data.get("osint_notes") or []
@@ -1005,7 +1118,9 @@ def render_port_scanner_tab() -> None:
                 if ct_err:
                     st.caption(f"ℹ️ Consulta Certificate Transparency: {ct_err}")
                 if subs:
-                    st.markdown(f"**Subdominios Observados ({len(subs)}):** `{', '.join(subs[:30])}`")
+                    st.markdown(
+                        f"**Subdominios Observados ({len(subs)}):** `{', '.join(subs[:30])}`"
+                    )
                 if dns_rec:
                     st.json(dns_rec)
 
@@ -1040,17 +1155,18 @@ def render_port_scanner_tab() -> None:
                 kpi2.metric("Listos para PQC (ML-KEM)", f"{pqc_ready_total}/{len(cbom_rows)}")
                 kpi3.metric("Riesgo Cuántico Alto", pqc_high_risk)
 
-                df_cbom = pd.DataFrame(cbom_rows)
-                st.dataframe(df_cbom, use_container_width=True)
+                st.dataframe(pd.DataFrame(cbom_rows), use_container_width=True)
             else:
                 st.info(
                     "ℹ️ Ninguno de los puertos abiertos respondió con protocolo TLS/SSL activo; "
                     "no se registraron activos criptográficos en el CBOM."
                 )
 
-            ai_report_content: str = st.session_state.get(
-                "scanner_last_ai_report", ""
-            )
+            if mitre_summary_rows:
+                st.markdown("### 🎯 Correlación MITRE ATT&CK y Planes de Mitigación en Memoria")
+                st.dataframe(pd.DataFrame(mitre_summary_rows), use_container_width=True)
+
+            ai_report_content: str = st.session_state.get("scanner_last_ai_report", "")
 
             if st.button("📝 Generar Informe Ejecutivo con IA (Gemini)"):
                 with st.spinner(
@@ -1069,11 +1185,19 @@ def render_port_scanner_tab() -> None:
                             f"{pd.DataFrame(hygiene_rows).to_string(index=False)}\n"
                         )
                     osint_context = ""
-                    if osint_data and (osint_data.get("subdomains") or osint_data.get("osint_notes")):
+                    if osint_data and (
+                        osint_data.get("subdomains") or osint_data.get("osint_notes")
+                    ):
                         osint_context = (
                             "\n\nHallazgos OSINT Pasivos:\n"
                             f"Subdominios: {', '.join((osint_data.get('subdomains') or [])[:20])}\n"
                             f"Notas: {' | '.join(osint_data.get('osint_notes') or [])}\n"
+                        )
+                    mitre_context = ""
+                    if mitre_summary_rows:
+                        mitre_context = (
+                            "\n\nCorrelación MITRE ATT&CK y Mitigaciones:\n"
+                            f"{pd.DataFrame(mitre_summary_rows).to_string(index=False)}\n"
                         )
 
                     prompt_ai = (
@@ -1082,7 +1206,8 @@ def render_port_scanner_tab() -> None:
                         f"{df.to_string(index=False)}"
                         f"{hygiene_context}"
                         f"{cbom_context}"
-                        f"{osint_context}\n\n"
+                        f"{osint_context}"
+                        f"{mitre_context}\n\n"
                         "Redacta un Informe Técnico y Ejecutivo de Auditoría EXHAUSTIVO y DETALLADO siguiendo estas reglas ESTRICTAS de formato y rigor técnico:\n"
                         "1. NO utilices tablas Markdown (nada de barras '|'), NO utilices delimitadores LaTeX ('$') ni emojis complejos.\n"
                         "2. Utiliza secciones numeradas claras y listas con viñetas simples ('-').\n"
@@ -1096,9 +1221,7 @@ def render_port_scanner_tab() -> None:
                         "   - 5. Hoja de Ruta y Plan de Acción Priorizado (corto, mediano y largo plazo con responsables sugeridos)."
                     )
                     ai_report_content = call_gemini_api(prompt_ai)
-                    st.session_state[
-                        "scanner_last_ai_report"
-                    ] = ai_report_content
+                    st.session_state["scanner_last_ai_report"] = ai_report_content
 
             if ai_report_content:
                 st.markdown("### 📋 Informe de Seguridad (Gemini AI)")
@@ -1131,10 +1254,14 @@ def render_port_scanner_tab() -> None:
                     {
                         "target": last_target,
                         "elapsed_seconds": elapsed,
+                        "scan_mitre_techniques": get_scan_mitre_techniques(
+                            [int(r["Puerto"]) for r in results]
+                        ),
                         "results": results,
                         "web_hygiene": hygiene_raw,
                         "cbom_inventory": cbom_raw,
                         "osint_recon": osint_data,
+                        "mitre_mitigation_preview": mitre_summary_rows,
                         "ai_report": ai_report_content,
                     },
                     indent=4,
@@ -1156,6 +1283,7 @@ def render_port_scanner_tab() -> None:
                         cbom_rows,
                         hygiene_rows,
                         osint_data,
+                        mitre_summary_rows,
                     )
                     st.download_button(
                         label="⬇️ Descargar Reporte en Word (.docx)",
