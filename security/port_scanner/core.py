@@ -5,7 +5,7 @@ from dataclasses import asdict
 from pathlib import Path
 import re
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable
 
 from core.governance import (
     ActionImpact,
@@ -20,12 +20,24 @@ from security.cve_cbom import (
     OfflineCPERepository,
     enrich_service_finding,
 )
+from security.mitre import MitreTechnique
 from .tls_auditor import TLSAuditor
+from .utils import DEFAULT_TLS_PORTS
 
-PortResult = Tuple[str, int, bool, Optional[str]]
-BannerResult = Tuple[str, int, bool, Optional[str], str, str, str]
+__all__ = [
+    "PortResult",
+    "BannerResult",
+    "COMMON_SERVICE_MAP",
+    "TLS_PORTS",
+    "HTTP_CANDIDATE_PORTS",
+    "WAF_SIGNATURES",
+    "PortScanner",
+]
 
-COMMON_SERVICE_MAP = {
+PortResult = tuple[str, int, bool, str | None]
+BannerResult = tuple[str, int, bool, str | None, str, str, str]
+
+COMMON_SERVICE_MAP: dict[int, str] = {
     21: "FTP",
     22: "SSH",
     23: "Telnet",
@@ -52,10 +64,27 @@ COMMON_SERVICE_MAP = {
     27017: "MongoDB",
 }
 
-TLS_PORTS = {443, 465, 636, 993, 995, 3389, 5432, 6379, 8443, 9443}
-HTTP_CANDIDATE_PORTS = {80, 81, 85, 443, 3000, 3001, 5000, 8000, 8008, 8080, 8081, 8443, 8888, 9000, 9090, 9443}
+TLS_PORTS: set[int] = set(DEFAULT_TLS_PORTS)
+HTTP_CANDIDATE_PORTS: set[int] = {
+    80,
+    81,
+    85,
+    443,
+    3000,
+    3001,
+    5000,
+    8000,
+    8008,
+    8080,
+    8081,
+    8443,
+    8888,
+    9000,
+    9090,
+    9443,
+}
 
-WAF_SIGNATURES = {
+WAF_SIGNATURES: dict[str, str] = {
     "cf-ray": "Cloudflare WAF/CDN",
     "cloudflare": "Cloudflare WAF/CDN",
     "akamai": "Akamai Edge/WAF",
@@ -70,23 +99,7 @@ WAF_SIGNATURES = {
 }
 
 
-def _find_cpe_database() -> Optional[Path]:
-    """Busca cpe_database.json en ubicaciones esperadas sin fallar si no existe."""
-    here = Path(__file__).resolve()
-    candidates = [
-        here.parent.parent / "cpe_database.json",          # security/cpe_database.json
-        here.parent.parent.parent / "cpe_database.json",   # <repo>/cpe_database.json
-        here.parent.parent.parent / "data" / "cpe_database.json",
-        Path.cwd() / "security" / "cpe_database.json",
-        Path.cwd() / "cpe_database.json",
-    ]
-    for path in candidates:
-        if path.is_file():
-            return path
-    return None
-
-
-def _detect_waf_signature(raw_headers_or_banner: Optional[str]) -> Optional[str]:
+def _detect_waf_signature(raw_headers_or_banner: str | None) -> str | None:
     """Identifica presencia de WAF, CDN o balanceador perimetral en cabeceras HTTP."""
     if not raw_headers_or_banner:
         return None
@@ -99,9 +112,9 @@ def _detect_waf_signature(raw_headers_or_banner: Optional[str]) -> Optional[str]
 
 def _guess_os_and_service(
     port: int,
-    banner: Optional[str],
-    observed_crypto: Optional[Dict[str, Any]] = None,
-) -> Tuple[str, str]:
+    banner: str | None,
+    observed_crypto: dict[str, Any] | None = None,
+) -> tuple[str, str]:
     """Estima servicio y posible sistema operativo a partir del puerto, banner y telemetría TLS."""
     service = COMMON_SERVICE_MAP.get(port, f"TCP/{port}")
     banner_text = (banner or "").strip()
@@ -136,11 +149,11 @@ def _guess_os_and_service(
 
 def _check_known_vulnerabilities(
     port: int,
-    banner: Optional[str],
+    banner: str | None,
     has_layer7_response: bool = False,
 ) -> str:
     """Heurística rápida de riesgos/CVEs conocidos por puerto, banner y respuesta en capa 7."""
-    findings: List[str] = []
+    findings: list[str] = []
     b = (banner or "").lower()
 
     if port == 21:
@@ -176,51 +189,64 @@ def _check_known_vulnerabilities(
 
 
 class PortScanner:
-    """Escáner TCP asíncrono v5.2 con gobernanza de alcance, sonda adaptativa HTTP/TLS,
-    detección de anomalías de borde y auditoría Post-Cuántica (CBOM)."""
+    """Escáner TCP asíncrono v5.3 en memoria con gobernanza de alcance,
+    sonda adaptativa HTTP/TLS, correlación MITRE ATT&CK y auditoría Post-Cuántica (CBOM),
+    sin requerir archivos satélite externos.
+    """
 
     def __init__(
         self,
         concurrency: int = 150,
         timeout: float = 1.5,
         banner_timeout: float = 1.0,
-        on_open: Optional[Callable[[BannerResult], None]] = None,
-        on_close: Optional[Callable[[PortResult], None]] = None,
-        cpe_db_path: Optional[str | Path] = None,
-        governance: Optional[GovernanceController] = None,
-        scope_guard: Optional[ScopeGuard] = None,
-        emergency_stop: Optional[EmergencyStop] = None,
+        on_open: Callable[[BannerResult], None] | None = None,
+        on_close: Callable[[PortResult], None] | None = None,
+        cpe_db_path: str | Path | None = None,
+        cpe_repository: OfflineCPERepository | None = None,
+        governance: GovernanceController | None = None,
+        scope_guard: ScopeGuard | None = None,
+        emergency_stop: EmergencyStop | None = None,
     ) -> None:
-        self.concurrency = max(1, concurrency)
-        self.timeout = max(0.2, timeout)
-        self.banner_timeout = max(0.1, banner_timeout)
+        self.concurrency = max(1, int(concurrency))
+        self.timeout = max(0.2, float(timeout))
+        self.banner_timeout = max(0.1, float(banner_timeout))
         self.on_open = on_open
         self.on_close = on_close
         self.semaphore = asyncio.Semaphore(self.concurrency)
-        self.governance: Optional[GovernanceController] = governance
-        self.scope_guard: Optional[ScopeGuard] = (
+        self.governance: GovernanceController | None = governance
+        self.scope_guard: ScopeGuard | None = (
             scope_guard or (governance.scope_guard if governance is not None else None)
         )
-        self.emergency_stop: Optional[EmergencyStop] = (
+        self.emergency_stop: EmergencyStop | None = (
             emergency_stop or (governance.emergency_stop if governance is not None else None)
         )
         self._crypto_analyzer = CBOMAnalyzer()
         self._tls_auditor = TLSAuditor(timeout=max(2.0, self.timeout))
-        self._cpe_repo: Optional[OfflineCPERepository] = self._load_cpe_repo(cpe_db_path)
-        self.last_cbom_assets: List[CBOMAsset] = []
-        self.last_tls_audits: List[Dict[str, Any]] = []
-        self.last_port_metrics: Dict[int, Dict[str, Any]] = {}
+        self._cpe_repo: OfflineCPERepository = self._init_cpe_repo(
+            cpe_repository=cpe_repository,
+            cpe_db_path=cpe_db_path,
+        )
+        self.last_cbom_assets: list[CBOMAsset] = []
+        self.last_tls_audits: list[dict[str, Any]] = []
+        self.last_port_metrics: dict[int, dict[str, Any]] = {}
+        self.last_mitre_techniques: list[str] = []
 
-    def _load_cpe_repo(self, cpe_db_path: Optional[str | Path]) -> Optional[OfflineCPERepository]:
-        target_path = Path(cpe_db_path) if cpe_db_path else _find_cpe_database()
-        if not target_path:
-            return None
-        try:
-            return OfflineCPERepository.from_json_file(target_path)
-        except Exception:
-            return None
+    @staticmethod
+    def _init_cpe_repo(
+        cpe_repository: OfflineCPERepository | None,
+        cpe_db_path: str | Path | None,
+    ) -> OfflineCPERepository:
+        """Inicializa el repositorio CPE en memoria (con opción explícita a JSON si se indica)."""
+        if cpe_repository is not None:
+            return cpe_repository
+        if cpe_db_path:
+            try:
+                return OfflineCPERepository.from_json_file(cpe_db_path)
+            except Exception:
+                pass
+        return OfflineCPERepository()
 
-    def _check_governance(self, host: str, port: Optional[int] = None) -> None:
+    def _check_governance(self, host: str, port: int | None = None) -> None:
         if self.emergency_stop is not None and self.emergency_stop.halted:
             raise EmergencyHaltViolation(
                 self.emergency_stop.halt_reason or "Escaneo abortado por EmergencyStop activo"
@@ -247,16 +273,19 @@ class PortScanner:
         host: str,
         port: int,
         force_probe: bool = False,
-    ) -> Optional[Dict[str, Any]]:
-        """Ejecuta auditoría TLS completa (certificado, suites débiles y sonda PQC) en puertos candidatos
-        o cuando una sonda de respaldo detecta TLS sobre un puerto no estándar."""
+    ) -> dict[str, Any] | None:
+        """Ejecuta auditoría TLS completa (certificado, suites débiles y sonda PQC)."""
         if not force_probe and port not in TLS_PORTS:
             return None
         try:
             audit_result = await self._tls_auditor.audit_endpoint(host=host, port=port)
             if not audit_result.tls_supported:
                 return None
-            audit_dict = asdict(audit_result)
+            audit_dict = (
+                audit_result.to_dict()
+                if hasattr(audit_result, "to_dict")
+                else asdict(audit_result)
+            )
             self.last_tls_audits.append(audit_dict)
             return audit_dict
         except Exception:
@@ -269,13 +298,13 @@ class PortScanner:
         if not lines:
             return ""
         status_line = lines[0]
-        headers_map: Dict[str, str] = {}
+        headers_map: dict[str, str] = {}
         for ln in lines[1:]:
             if ":" in ln:
                 k, v = ln.split(":", 1)
                 headers_map[k.strip().lower()] = v.strip()
 
-        parts: List[str] = []
+        parts: list[str] = []
         if "server" in headers_map:
             parts.append(f"Server: {headers_map['server']}")
         if "x-powered-by" in headers_map:
@@ -297,10 +326,8 @@ class PortScanner:
         port: int,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
-    ) -> Tuple[Optional[str], bool]:
-        """Intenta lectura pasiva rápida y luego sonda HTTP adaptativa.
-        Retorna (banner_o_cabecera, hubo_respuesta_capa_7)."""
-        # 1. Lectura pasiva rápida (SSH, FTP, SMTP, Redis, banners directos)
+    ) -> tuple[str | None, bool]:
+        """Intenta lectura pasiva rápida y luego sonda HTTP adaptativa."""
         passive_wait = min(self.banner_timeout, 0.45)
         try:
             data = await asyncio.wait_for(reader.read(256), timeout=passive_wait)
@@ -313,12 +340,11 @@ class PortScanner:
         except Exception:
             pass
 
-        # 2. Sonda HTTP HEAD para puertos web o puertos altos sin banner pasivo
         if port in HTTP_CANDIDATE_PORTS or port >= 1024:
             try:
                 probe = (
                     f"HEAD / HTTP/1.1\r\nHost: {host}\r\n"
-                    f"User-Agent: ATOMUM-Scanner/5.2\r\nConnection: close\r\n\r\n"
+                    f"User-Agent: ATOMUM-Scanner/5.3\r\nConnection: close\r\n\r\n"
                 ).encode("utf-8", errors="ignore")
                 writer.write(probe)
                 await writer.drain()
@@ -337,10 +363,12 @@ class PortScanner:
         self,
         host: str,
         port: int,
-        banner: Optional[str],
+        banner: str | None,
         base_vulns: str,
-        observed_crypto: Optional[Dict[str, Any]] = None,
-    ) -> str:
+        observed_crypto: dict[str, Any] | None = None,
+    ) -> tuple[str, list[str], float]:
+        """Enriquece el hallazgo con CPE/CVE en memoria, CBOM PQC y técnicas MITRE."""
+        default_mitre = [MitreTechnique.NETWORK_SERVICE_DISCOVERY.id]
         try:
             enriched = enrich_service_finding(
                 target=host,
@@ -354,13 +382,19 @@ class PortScanner:
             if isinstance(cbom_asset, CBOMAsset):
                 self.last_cbom_assets.append(cbom_asset)
 
-            parts: List[str] = []
+            mitre_techs: list[str] = list(enriched.get("mitre_techniques") or default_mitre)
+            for tech in mitre_techs:
+                if tech not in self.last_mitre_techniques:
+                    self.last_mitre_techniques.append(tech)
+
+            risk_score = float(enriched.get("risk_score") or 0.0)
+
+            parts: list[str] = []
             if "Sin CVE crítico directo" not in base_vulns:
                 parts.append(base_vulns)
 
-            # Correlación CPE/CVE (solo si hay banner y repositorio cargado)
-            if banner and self._cpe_repo is not None:
-                cves: List[str] = enriched.get("cves") or []
+            if banner:
+                cves: list[str] = enriched.get("cves") or []
                 matches = enriched.get("cpe_matches") or []
 
                 if cves:
@@ -372,7 +406,6 @@ class PortScanner:
                     if top_match.cpe_uri and top_match.cpe_uri not in base_vulns:
                         parts.append(f"CPE: {top_match.cpe_uri}")
 
-            # Hallazgos criptográficos y postura Post-Cuántica (independiente del banner)
             if isinstance(cbom_asset, CBOMAsset):
                 pqc_tag = f"PQC:{'OK' if cbom_asset.pqc_ready else cbom_asset.quantum_risk_level}"
                 if cbom_asset.posture_flags:
@@ -380,9 +413,12 @@ class PortScanner:
                 else:
                     parts.append(f"CBOM [{pqc_tag}]")
 
-            return " | ".join(parts) if parts else base_vulns
+            return (parts and " | ".join(parts)) or base_vulns, mitre_techs, risk_score
         except Exception:
-            return base_vulns
+            for tech in default_mitre:
+                if tech not in self.last_mitre_techniques:
+                    self.last_mitre_techniques.append(tech)
+            return base_vulns, default_mitre, 0.0
 
     async def _probe_port(self, host: str, port: int) -> None:
         if self.emergency_stop is not None and self.emergency_stop.halted:
@@ -390,7 +426,7 @@ class PortScanner:
         async with self.semaphore:
             if self.emergency_stop is not None and self.emergency_stop.halted:
                 return
-            writer: Optional[asyncio.StreamWriter] = None
+            writer: asyncio.StreamWriter | None = None
             start_ts = time.perf_counter()
             try:
                 reader, writer = await asyncio.wait_for(
@@ -403,8 +439,6 @@ class PortScanner:
                     host=host, port=port, reader=reader, writer=writer
                 )
 
-                # Si es puerto TLS estándar O si no hubo respuesta en texto plano (posible HTTPS en puerto alto),
-                # lanzamos la auditoría TLS / Post-Cuántica
                 should_probe_tls = (port in TLS_PORTS) or (not has_l7)
                 observed_crypto = await self._probe_tls_metadata(
                     host=host,
@@ -415,7 +449,9 @@ class PortScanner:
                     has_l7 = True
                     if not banner:
                         tls_ver = observed_crypto.get("tls_version") or "TLS"
-                        cn_match = re.search(r"CN=([^,]+)", str(observed_crypto.get("cert_subject") or ""))
+                        cn_match = re.search(
+                            r"CN=([^,]+)", str(observed_crypto.get("cert_subject") or "")
+                        )
                         cn_label = f" | CN={cn_match.group(1)}" if cn_match else ""
                         banner = f"{tls_ver} Handshake{cn_label}"
 
@@ -425,7 +461,7 @@ class PortScanner:
                 base_vulns = _check_known_vulnerabilities(
                     port=port, banner=banner, has_layer7_response=has_l7
                 )
-                vulns = self._enrich_vulns(
+                vulns, mitre_techs, risk_score = self._enrich_vulns(
                     host=host,
                     port=port,
                     banner=banner,
@@ -436,8 +472,12 @@ class PortScanner:
                 self.last_port_metrics[port] = {
                     "latency_ms": latency_ms,
                     "has_layer7_response": has_l7,
-                    "tls_supported": bool(observed_crypto and observed_crypto.get("tls_supported")),
+                    "tls_supported": bool(
+                        observed_crypto and observed_crypto.get("tls_supported")
+                    ),
                     "waf_detected": _detect_waf_signature(banner),
+                    "mitre_techniques": mitre_techs,
+                    "risk_score": risk_score,
                 }
 
                 if self.on_open is not None:
@@ -463,13 +503,21 @@ class PortScanner:
                     except Exception:
                         pass
 
-    async def scan_ports(self, host: str, ports: List[int]) -> None:
-        unique_ports = list(dict.fromkeys(ports))
-        if not unique_ports:
+    async def scan_ports(self, host: str, ports: list[int]) -> None:
+        valid_ports: list[int] = []
+        for p in dict.fromkeys(ports):
+            if not isinstance(p, bool) and isinstance(p, int) and 1 <= p <= 65535:
+                valid_ports.append(p)
+        if not valid_ports:
             return
-        self._check_governance(host=host, port=unique_ports[0] if len(unique_ports) == 1 else None)
+
+        self._check_governance(
+            host=host,
+            port=valid_ports[0] if len(valid_ports) == 1 else None,
+        )
         self.last_cbom_assets = []
         self.last_tls_audits = []
         self.last_port_metrics = {}
-        tasks = [asyncio.create_task(self._probe_port(host=host, port=p)) for p in unique_ports]
+        self.last_mitre_techniques = []
+        tasks = [asyncio.create_task(self._probe_port(host=host, port=p)) for p in valid_ports]
         await asyncio.gather(*tasks, return_exceptions=True)
