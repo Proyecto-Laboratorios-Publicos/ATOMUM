@@ -1,9 +1,10 @@
+from __future__ import annotations
+
 from enum import Enum
-from typing import Optional
 
 
 class MitreTechnique(Enum):
-    """Técnicas principales de MITRE ATT&CK normalizadas para escaneo y respuesta SOC."""
+    """Técnicas principales de MITRE ATT&CK normalizadas en memoria para escaneo y SOC."""
 
     # Discovery & Reconnaissance
     NETWORK_SERVICE_DISCOVERY = ("Network Service Discovery", "T1046", "Discovery")
@@ -42,8 +43,10 @@ class MitreTechnique(Enum):
         "T1027",
         "Defense Evasion",
     )
+    WEAKEN_ENCRYPTION = ("Weaken Encryption", "T1600", "Defense Evasion")
 
     # Credential Access & Collection
+    OS_CREDENTIAL_DUMPING = ("OS Credential Dumping", "T1003", "Credential Access")
     ADVERSARY_IN_THE_MIDDLE = (
         "Adversary-in-the-Middle",
         "T1557",
@@ -61,7 +64,7 @@ class MitreTechnique(Enum):
         return self.technique_id
 
     @classmethod
-    def from_id(cls, technique_id: str) -> Optional["MitreTechnique"]:
+    def from_id(cls, technique_id: str) -> MitreTechnique | None:
         normalized = technique_id.strip().upper()
         for member in cls:
             if member.technique_id == normalized:
@@ -69,9 +72,21 @@ class MitreTechnique(Enum):
         return None
 
     @classmethod
-    def for_tactic(cls, tactic: str) -> list["MitreTechnique"]:
+    def from_name(cls, name: str) -> MitreTechnique | None:
+        normalized = name.strip().lower()
+        for member in cls:
+            if member.value.lower() == normalized or member.name.lower() == normalized:
+                return member
+        return None
+
+    @classmethod
+    def for_tactic(cls, tactic: str) -> list[MitreTechnique]:
         target = tactic.strip().lower()
         return [member for member in cls if member.tactic.lower() == target]
+
+    @classmethod
+    def all_ids(cls) -> list[str]:
+        return [member.technique_id for member in cls]
 
     def __str__(self) -> str:
         return f"{self.value} ({self.technique_id})"
