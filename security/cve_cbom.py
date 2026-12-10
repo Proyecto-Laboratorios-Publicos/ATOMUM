@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -12,6 +12,87 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
+from security.mitre import MitreTechnique
+from security.mitigation import CRYPTO_FINDING_MITRE_MAP
+
+__all__ = [
+    "CPEMatch",
+    "CBOMAsset",
+    "ServiceEnrichmentResult",
+    "OfflineCPERepository",
+    "CBOMAnalyzer",
+    "enrich_service_finding",
+]
+
+_PQC_KEX_TOKENS: Tuple[str, ...] = (
+    "MLKEM",
+    "KYBER",
+    "HYBRID",
+    "PQC",
+)
+
+_PQC_SIG_TOKENS: Tuple[str, ...] = (
+    "ML-DSA",
+    "MLDSA",
+    "DILITHIUM",
+    "SLH-DSA",
+    "SLHDSA",
+    "SPHINCS",
+    "FALCON",
+)
+
+_WEAK_TLS: set[str] = {
+    "SSLV2",
+    "SSLV3",
+    "TLSV1",
+    "TLSV1.0",
+    "TLSV1.1",
+    "TLS 1.0",
+    "TLS 1.1",
+}
+
+_DEPRECATED_CIPHERS: Tuple[str, ...] = (
+    "RC4",
+    "3DES",
+    "DES",
+    "NULL",
+    "EXPORT",
+    "ANON",
+    "MD5",
+)
+
+_WEAK_SIGS: Tuple[str, ...] = ("MD2", "MD5", "SHA1", "SHA-1")
+
+_REMEDIATION_CATALOG: Dict[str, str] = {
+    "DEPRECATED_TLS_VERSION": (
+        "Disable legacy TLS 1.0/1.1 on server or load balancer; enforce TLS 1.2+ and prioritize TLS 1.3."
+    ),
+    "WEAK_TLS_VERSION": (
+        "Update TLS configuration to remove obsolete protocol versions (SSLv3/TLS 1.0/TLS 1.1)."
+    ),
+    "INSECURE_NEGOTIATED_TLS": (
+        "Enforce TLS 1.3 baseline negotiation and disable downgrade fallbacks."
+    ),
+    "WEAK_CIPHER_SUITE": (
+        "Remove CBC, 3DES, RC4, or non-PFS cipher suites; enforce AES-256-GCM or ChaCha20-Poly1305."
+    ),
+    "DEPRECATED_CIPHER_TOKEN": (
+        "Purge legacy symmetric primitives and enforce modern AEAD cipher suites."
+    ),
+    "WEAK_SIGNATURE_ALGORITHM": (
+        "Replace MD5/SHA-1 signatures with SHA-256/SHA-384 or approved post-quantum signature schemes."
+    ),
+    "WEAK_RSA_KEY": (
+        "Rotate X.509 certificate to RSA >= 3072 bits or ECDSA P-384 as pre-PQC transition."
+    ),
+    "CERT_EXPIRED": (
+        "Renew expired X.509 certificate and automate rotation lifecycle."
+    ),
+    "NO_PQC_KEY_EXCHANGE": (
+        "Enable hybrid Post-Quantum key exchange (e.g., X25519MLKEM768) in TLS 1.3 endpoints."
+    ),
+}
+
 
 class CPEMatch(BaseModel):
     cpe_uri: str
@@ -21,6 +102,7 @@ class CPEMatch(BaseModel):
     cves: List[str] = Field(default_factory=list)
     max_cvss: Optional[float] = None
     matched_by: str = "banner_token"
+    mitre_techniques: List[str] = Field(default_factory=list)
 
 
 class CBOMAsset(BaseModel):
@@ -41,6 +123,7 @@ class CBOMAsset(BaseModel):
     pqc_readiness: str = "needs_assessment"
     posture_flags: List[str] = Field(default_factory=list)
     remediation_hints: List[str] = Field(default_factory=list)
+    mitre_techniques: List[str] = Field(default_factory=list)
     cbom_sha256: str = ""
     observed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -62,12 +145,37 @@ class CBOMAsset(BaseModel):
                     "quantum_risk_level": self.quantum_risk_level,
                     "pqc_readiness": self.pqc_readiness,
                     "posture_flags": self.posture_flags,
+                    "mitre_techniques": self.mitre_techniques,
                 },
                 sort_keys=True,
                 separators=(",", ":"),
                 default=str,
             )
             self.cbom_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class ServiceEnrichmentResult:
+    cpe_matches: List[CPEMatch]
+    cves: List[str]
+    cbom_asset: Optional[CBOMAsset]
+    mitre_techniques: List[str]
+    pqc_ready: bool
+    quantum_risk_level: str
+    risk_score: float
+    remediation_hints: List[str]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "cpe_matches": self.cpe_matches,
+            "cves": self.cves,
+            "cbom_asset": self.cbom_asset,
+            "mitre_techniques": self.mitre_techniques,
+            "pqc_ready": self.pqc_ready,
+            "quantum_risk_level": self.quantum_risk_level,
+            "risk_score": self.risk_score,
+            "remediation_hints": self.remediation_hints,
+        }
 
 
 def _parse_cvss(raw_value: Any) -> Optional[float]:
@@ -92,7 +200,7 @@ def _parse_int_safe(raw_value: Any) -> Optional[int]:
 
 
 def _normalize_crypto_payload(raw_payload: Any) -> Dict[str, Any]:
-    """Permite recibir tanto un dict como una instancia dataclass (ej. TLSAuditResult)."""
+    """Permite recibir un dict, instancia dataclass (ej. TLSAuditResult) o BaseModel."""
     if is_dataclass(raw_payload) and not isinstance(raw_payload, type):
         return asdict(raw_payload)
     if isinstance(raw_payload, BaseModel):
@@ -100,6 +208,14 @@ def _normalize_crypto_payload(raw_payload: Any) -> Dict[str, Any]:
     if isinstance(raw_payload, dict):
         return raw_payload
     raise ValueError("observed_crypto debe ser un diccionario, BaseModel o dataclass válido.")
+
+
+def _has_pqc_signal(kex_group: Optional[str], sig_alg: Optional[str]) -> bool:
+    kex_upper = (kex_group or "").upper()
+    sig_upper = (sig_alg or "").upper()
+    return any(tok in kex_upper for tok in _PQC_KEX_TOKENS) or any(
+        tok in sig_upper for tok in _PQC_SIG_TOKENS
+    )
 
 
 _BUILTIN_CPE_ENTRIES: List[Dict[str, Any]] = [
@@ -110,6 +226,7 @@ _BUILTIN_CPE_ENTRIES: List[Dict[str, Any]] = [
         "cpe": "cpe:2.3:a:openbsd:openssh:*:*:*:*:*:*:*:*",
         "cves": ["CVE-2023-38408", "CVE-2024-6387"],
         "max_cvss": 9.8,
+        "mitre_techniques": [MitreTechnique.EXPLOIT_PUBLIC_FACING_APPLICATION.id],
     },
     {
         "vendor": "nginx",
@@ -118,6 +235,7 @@ _BUILTIN_CPE_ENTRIES: List[Dict[str, Any]] = [
         "cpe": "cpe:2.3:a:nginx:nginx:*:*:*:*:*:*:*:*",
         "cves": ["CVE-2021-23017", "CVE-2022-41741"],
         "max_cvss": 7.7,
+        "mitre_techniques": [MitreTechnique.EXPLOIT_PUBLIC_FACING_APPLICATION.id],
     },
     {
         "vendor": "apache",
@@ -126,6 +244,7 @@ _BUILTIN_CPE_ENTRIES: List[Dict[str, Any]] = [
         "cpe": "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*",
         "cves": ["CVE-2021-41773", "CVE-2023-25690"],
         "max_cvss": 9.8,
+        "mitre_techniques": [MitreTechnique.EXPLOIT_PUBLIC_FACING_APPLICATION.id],
     },
     {
         "vendor": "openssl",
@@ -134,12 +253,13 @@ _BUILTIN_CPE_ENTRIES: List[Dict[str, Any]] = [
         "cpe": "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*",
         "cves": ["CVE-2022-0778", "CVE-2023-0286"],
         "max_cvss": 7.5,
+        "mitre_techniques": ["T1600", MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id],
     },
 ]
 
 
 class OfflineCPERepository:
-    """Consulta determinista y offline sobre cpe_database.json con caché TTL."""
+    """Consulta determinista en memoria con caché TTL y LRU acotado (sin archivos satélite)."""
 
     def __init__(
         self,
@@ -180,7 +300,7 @@ class OfflineCPERepository:
                 max_cache_entries=max_cache_entries,
             )
         raise ValueError(
-            "Formato inválido en cpe_database.json: se esperaba lista o dict con 'entries'."
+            "Formato inválido en la base CPE JSON: se esperaba lista o dict con 'entries'."
         )
 
     def clear_cache(self) -> None:
@@ -214,7 +334,7 @@ class OfflineCPERepository:
 
     @staticmethod
     def extract_service_tokens(banner_or_text: str) -> List[str]:
-        """Extrae tokens de producto/versión desde un banner de red o cabecera."""
+        """Extrae tokens de producto y versión desde un banner de red o cabecera."""
         if not banner_or_text:
             return []
         cleaned = banner_or_text.strip().lower()
@@ -230,6 +350,9 @@ class OfflineCPERepository:
             base_ver = re.match(r"^(\d+(?:\.\d+){0,2})", ver_clean)
             if base_ver and base_ver.group(1) != ver_clean:
                 tokens.append(f"{product}:{base_ver.group(1)}")
+            major_ver = re.match(r"^(\d+)", ver_clean)
+            if major_ver and major_ver.group(1) != ver_clean:
+                tokens.append(f"{product}:{major_ver.group(1)}")
             if product not in tokens:
                 tokens.append(product)
 
@@ -239,7 +362,7 @@ class OfflineCPERepository:
         return tokens
 
     def correlate_banner(self, banner_or_text: str) -> List[CPEMatch]:
-        """Correlaciona un banner o descripción de servicio contra la base CPE local con caché TTL."""
+        """Correlaciona un banner o descripción de servicio contra el catálogo en memoria."""
         tokens = self.extract_service_tokens(banner_or_text)
         if not tokens:
             return []
@@ -266,12 +389,23 @@ class OfflineCPERepository:
                 if str(a).strip()
             ]
             cves_raw = item.get("cves", [])
-            cves = (
-                [str(c).strip() for c in cves_raw if str(c).strip()]
-                if isinstance(cves_raw, list)
-                else []
-            )
+            cves: List[str] = []
+            if isinstance(cves_raw, list):
+                for raw_cve in cves_raw:
+                    c_str = str(raw_cve).strip().upper()
+                    if c_str and c_str not in cves:
+                        cves.append(c_str)
             max_cvss = _parse_cvss(item.get("max_cvss"))
+
+            raw_techs = item.get("mitre_techniques", [])
+            mitre_techs: List[str] = []
+            if isinstance(raw_techs, list):
+                for t in raw_techs:
+                    t_norm = str(t).strip().upper()
+                    if t_norm and t_norm not in mitre_techs:
+                        mitre_techs.append(t_norm)
+            if not mitre_techs:
+                mitre_techs.append(MitreTechnique.EXPLOIT_PUBLIC_FACING_APPLICATION.id)
 
             candidates = {c for c in [product, vendor, *aliases] if c}
             versioned_keys = (
@@ -295,6 +429,7 @@ class OfflineCPERepository:
                         cves=cves,
                         max_cvss=max_cvss,
                         matched_by=matched_by,
+                        mitre_techniques=mitre_techs,
                     )
                 )
 
@@ -311,38 +446,7 @@ class OfflineCPERepository:
 
 
 class CBOMAnalyzer:
-    """Evalúa postura criptográfica observada (incluyendo sondas PQC) para construir entradas CBOM."""
-
-    _WEAK_TLS = {"SSLV2", "SSLV3", "TLSV1", "TLSV1.0", "TLSV1.1", "TLS 1.0", "TLS 1.1"}
-    _DEPRECATED_CIPHERS = ("RC4", "3DES", "DES", "NULL", "EXPORT", "ANON", "MD5")
-    _WEAK_SIGS = ("MD2", "MD5", "SHA1", "SHA-1")
-
-    _REMEDIATION_CATALOG = {
-        "DEPRECATED_TLS_VERSION": (
-            "Deshabilitar TLS 1.0/1.1 en el servidor o balanceador; exigir TLS 1.2+ y priorizar TLS 1.3."
-        ),
-        "WEAK_TLS_VERSION": (
-            "Actualizar la configuración TLS para eliminar versiones obsoletas (SSLv3/TLS 1.0/TLS 1.1)."
-        ),
-        "WEAK_CIPHER_SUITE": (
-            "Eliminar suites basadas en CBC, 3DES, RC4 o sin Forward Secrecy; usar AES-256-GCM o ChaCha20-Poly1305."
-        ),
-        "DEPRECATED_CIPHER_TOKEN": (
-            "Sustituir primitivas simétricas heredadas por cifrados AEAD modernos."
-        ),
-        "WEAK_SIGNATURE_ALGORITHM": (
-            "Reemplazar firmas basadas en MD5 o SHA-1 por SHA-256/SHA-384 o esquemas de firma aprobados."
-        ),
-        "WEAK_RSA_KEY": (
-            "Rotar certificado X.509 hacia RSA >= 3072 bits o ECDSA P-384 como transición previa a ML-DSA."
-        ),
-        "CERT_EXPIRED": (
-            "Renovar el certificado X.509 expirado y automatizar su ciclo de vida con ACME."
-        ),
-        "NO_PQC_KEY_EXCHANGE": (
-            "Habilitar intercambio de claves híbrido Post-Cuántico (X25519MLKEM768) en OpenSSL 3.5+, Nginx o proxy perimetral."
-        ),
-    }
+    """Evalúa postura criptográfica observada (TLS, claves y PQC) para construir CBOMAsset."""
 
     def inspect_crypto_observation(
         self,
@@ -357,11 +461,13 @@ class CBOMAnalyzer:
         cipher_raw = data.get("cipher_suite")
         key_alg_raw = data.get("key_algorithm") or data.get("public_key_algo")
         key_bits = _parse_int_safe(
-            data.get("key_bits") if data.get("key_bits") is not None else data.get("public_key_bits")
+            data.get("key_bits")
+            if data.get("key_bits") is not None
+            else data.get("public_key_bits")
         )
         sig_alg_raw = data.get("signature_algorithm")
         kex_group_raw = data.get("key_exchange_group")
-        pqc_ready = bool(data.get("pqc_ready", False))
+        raw_pqc = data.get("pqc_ready")
 
         tls_ver = str(tls_ver_raw).strip() if tls_ver_raw else None
         cipher = str(cipher_raw).strip() if cipher_raw else None
@@ -369,36 +475,47 @@ class CBOMAnalyzer:
         sig_alg = str(sig_alg_raw).strip() if sig_alg_raw else None
         kex_group = str(kex_group_raw).strip() if kex_group_raw else None
 
+        inferred_pqc = _has_pqc_signal(kex_group, sig_alg)
+        pqc_ready = bool(raw_pqc) if raw_pqc is not None else inferred_pqc
+
         flags: List[str] = []
         hints: List[str] = []
+        mitre_techniques: List[str] = []
+
+        def _add_mitre(tech_id: str) -> None:
+            norm = tech_id.strip().upper()
+            if norm and norm not in mitre_techniques:
+                mitre_techniques.append(norm)
 
         def _add_flag(flag_str: str, rule_key: str) -> None:
             if flag_str not in flags:
                 flags.append(flag_str)
-            hint = self._REMEDIATION_CATALOG.get(rule_key)
+            hint = _REMEDIATION_CATALOG.get(rule_key)
             if hint and hint not in hints:
                 hints.append(hint)
+            mapped_tech = CRYPTO_FINDING_MITRE_MAP.get(rule_key, "T1600")
+            _add_mitre(mapped_tech)
 
         for finding in data.get("findings", []):
             if not isinstance(finding, dict):
                 continue
-            code = str(finding.get("code", "")).strip()
+            code = str(finding.get("code", "")).strip().upper()
             sev = str(finding.get("severity", "")).upper()
             if code and sev in {"CRITICAL", "HIGH", "MEDIUM"}:
                 _add_flag(f"{code}:{sev}", code)
 
-        if tls_ver and tls_ver.upper() in self._WEAK_TLS:
+        if tls_ver and tls_ver.upper() in _WEAK_TLS:
             _add_flag(f"WEAK_TLS_VERSION:{tls_ver}", "WEAK_TLS_VERSION")
 
         if cipher:
             cipher_upper = cipher.upper()
-            for bad in self._DEPRECATED_CIPHERS:
+            for bad in _DEPRECATED_CIPHERS:
                 if bad in cipher_upper:
                     _add_flag(f"DEPRECATED_CIPHER_TOKEN:{bad}", "DEPRECATED_CIPHER_TOKEN")
 
         if sig_alg:
             sig_upper = sig_alg.upper()
-            for weak_sig in self._WEAK_SIGS:
+            for weak_sig in _WEAK_SIGS:
                 if weak_sig in sig_upper:
                     _add_flag(f"WEAK_SIGNATURE_ALGORITHM:{sig_alg}", "WEAK_SIGNATURE_ALGORITHM")
 
@@ -409,30 +526,40 @@ class CBOMAnalyzer:
             elif ("EC" in alg_upper or "ECDSA" in alg_upper) and key_bits < 256:
                 _add_flag(f"WEAK_ECC_KEY_SIZE:{key_bits}b", "WEAK_RSA_KEY")
 
-        if not pqc_ready and (tls_ver or cipher or key_alg):
+        has_weak_or_legacy = any(
+            token in f
+            for f in flags
+            for token in ("WEAK_", "DEPRECATED_", "CERT_EXPIRED")
+        )
+
+        if not pqc_ready and (tls_ver or cipher or key_alg or kex_group):
             _add_flag("NO_PQC_KEY_EXCHANGE:MEDIUM", "NO_PQC_KEY_EXCHANGE")
 
         explicit_risk = str(data.get("quantum_risk_level", "")).upper().strip()
         if explicit_risk in {"LOW", "MEDIUM", "HIGH"}:
             quantum_risk_level = explicit_risk
-        elif pqc_ready:
+        elif pqc_ready and not has_weak_or_legacy:
             quantum_risk_level = "LOW"
-        elif tls_ver == "TLSv1.3" and not any("WEAK_" in f or "DEPRECATED_" in f for f in flags):
+        elif tls_ver == "TLSv1.3" and not has_weak_or_legacy:
             quantum_risk_level = "MEDIUM"
         else:
             quantum_risk_level = "HIGH"
 
-        if not tls_ver and not cipher and not key_alg and not sig_alg:
+        if not tls_ver and not cipher and not key_alg and not sig_alg and not kex_group:
             pqc_readiness = "no_crypto_telemetry_observed"
-        elif pqc_ready and not any("WEAK_" in f or "DEPRECATED_" in f or "CERT_EXPIRED" in f for f in flags):
+        elif pqc_ready and not has_weak_or_legacy:
             pqc_readiness = "pqc_hybrid_enabled"
-        elif any("WEAK_" in f or "DEPRECATED_" in f or "CERT_EXPIRED" in f for f in flags):
+        elif has_weak_or_legacy:
             pqc_readiness = "quantum_vulnerable_or_legacy"
         else:
             pqc_readiness = "classical_tls_needs_pqc_migration"
 
         resolved_port = port if port is not None else _parse_int_safe(data.get("port"))
-        asset_id = f"{target}:{resolved_port}" if (resolved_port is not None and resolved_port > 0) else target
+        asset_id = (
+            f"{target}:{resolved_port}"
+            if (resolved_port is not None and resolved_port > 0)
+            else target
+        )
 
         return CBOMAsset(
             asset_id=asset_id,
@@ -450,6 +577,7 @@ class CBOMAnalyzer:
             pqc_readiness=pqc_readiness,
             posture_flags=flags,
             remediation_hints=hints,
+            mitre_techniques=mitre_techniques,
         )
 
     def from_tls_audit(self, tls_audit: Any) -> CBOMAsset:
@@ -473,13 +601,21 @@ def enrich_service_finding(
     crypto_analyzer: Optional[CBOMAnalyzer] = None,
     observed_crypto: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Correlaciona un banner con CPE/CVEs y construye un CBOMAsset si hay telemetría TLS/PQC."""
+    """Correlaciona un banner con CPE/CVEs, construye CBOMAsset y consolida técnicas MITRE."""
     cpe_matches: List[CPEMatch] = repository.correlate_banner(banner) if repository else []
     cves: List[str] = []
+    mitre_techniques: List[str] = []
+    max_cvss: Optional[float] = None
+
     for match in cpe_matches:
         for cve in match.cves:
             if cve not in cves:
                 cves.append(cve)
+        for tech in match.mitre_techniques:
+            if tech not in mitre_techniques:
+                mitre_techniques.append(tech)
+        if match.max_cvss is not None:
+            max_cvss = match.max_cvss if max_cvss is None else max(max_cvss, match.max_cvss)
 
     cbom_asset: Optional[CBOMAsset] = None
     if crypto_analyzer and observed_crypto:
@@ -489,12 +625,31 @@ def enrich_service_finding(
             port=port,
             protocol="tls",
         )
+        for tech in cbom_asset.mitre_techniques:
+            if tech not in mitre_techniques:
+                mitre_techniques.append(tech)
 
-    return {
-        "cpe_matches": cpe_matches,
-        "cves": cves,
-        "cbom_asset": cbom_asset,
-        "pqc_ready": cbom_asset.pqc_ready if cbom_asset else False,
-        "quantum_risk_level": cbom_asset.quantum_risk_level if cbom_asset else "UNKNOWN",
-        "remediation_hints": cbom_asset.remediation_hints if cbom_asset else [],
-    }
+    if not mitre_techniques and banner.strip():
+        mitre_techniques.append(MitreTechnique.NETWORK_SERVICE_DISCOVERY.id)
+
+    pqc_ready = cbom_asset.pqc_ready if cbom_asset else False
+    quantum_risk_level = cbom_asset.quantum_risk_level if cbom_asset else "UNKNOWN"
+    remediation_hints = list(cbom_asset.remediation_hints) if cbom_asset else []
+
+    base_score = (max_cvss or 0.0) * 10.0
+    if quantum_risk_level == "HIGH":
+        base_score = max(base_score, 75.0)
+    elif quantum_risk_level == "MEDIUM":
+        base_score = max(base_score, 45.0)
+    risk_score = round(min(100.0, base_score), 1)
+
+    return ServiceEnrichmentResult(
+        cpe_matches=cpe_matches,
+        cves=cves,
+        cbom_asset=cbom_asset,
+        mitre_techniques=mitre_techniques,
+        pqc_ready=pqc_ready,
+        quantum_risk_level=quantum_risk_level,
+        risk_score=risk_score,
+        remediation_hints=remediation_hints,
+    ).to_dict()
