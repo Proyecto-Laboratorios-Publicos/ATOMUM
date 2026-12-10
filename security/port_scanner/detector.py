@@ -6,10 +6,21 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 import ssl
 import time
-from typing import Any, Coroutine, Dict, List, Optional
+from typing import Any, Coroutine
 
 from security.cve_cbom import CBOMAnalyzer
+from security.mitigation import SCAN_SIGNAL_MITRE_MAP
+from security.mitre import MitreTechnique
 from .tls_auditor import TLSAuditor
+
+__all__ = [
+    "PortState",
+    "PortProbeResult",
+    "ScanSummary",
+    "HardenedPortDetector",
+    "TLS_PORTS",
+    "HTTP_PORTS",
+]
 
 
 class PortState(str, Enum):
@@ -24,29 +35,59 @@ class PortProbeResult:
     port: int
     state: PortState
     latency_ms: float
-    banner: Optional[str] = None
+    banner: str | None = None
     evidence_confirmed: bool = False
     detail: str = ""
-    extra: Dict[str, Any] = field(default_factory=dict)
+    mitre_techniques: list[str] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_scan_finding(self) -> dict[str, Any]:
+        """Convierte el resultado en un hallazgo compatible con MitigationEngine.remediate_scan_finding."""
+        signal = (
+            "PQC_GAP"
+            if self.extra.get("quantum_risk_level") == "HIGH"
+            else ("TLS_WEAKNESS" if self.extra.get("tls_version") else "OPEN_PORT")
+        )
+        return {
+            "finding_id": f"{self.host}:{self.port}:{self.state.value}",
+            "target": self.host,
+            "port": self.port,
+            "signal": signal,
+            "severity": "HIGH" if self.extra.get("quantum_risk_level") == "HIGH" else "MEDIUM",
+            "technique_id": (
+                self.mitre_techniques[0]
+                if self.mitre_techniques
+                else SCAN_SIGNAL_MITRE_MAP.get(signal, MitreTechnique.NETWORK_SERVICE_DISCOVERY.id)
+            ),
+            "mitre_techniques": list(self.mitre_techniques),
+            "evidence": {
+                "state": self.state.value,
+                "banner": self.banner,
+                "latency_ms": self.latency_ms,
+                "detail": self.detail,
+            },
+        }
 
 
 @dataclass
 class ScanSummary:
     host: str
-    confirmed_open: List[PortProbeResult]
+    confirmed_open: list[PortProbeResult]
     filtered_or_ambiguous_count: int
     closed_count: int
     edge_anomaly_detected: bool
-    anomaly_reason: Optional[str] = None
+    anomaly_reason: str | None = None
     total_scanned: int = 0
     scope_verified: bool = True
+    mitre_techniques: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serializa el resumen del escaneo a diccionario listo para JSON o memoria."""
         return {
             "host": self.host,
             "total_scanned": self.total_scanned,
             "scope_verified": self.scope_verified,
+            "mitre_techniques": list(self.mitre_techniques),
             "confirmed_open": [
                 {
                     **asdict(r),
@@ -61,8 +102,8 @@ class ScanSummary:
         }
 
 
-TLS_PORTS = {443, 465, 636, 853, 993, 995, 3389, 5432, 6379, 8443, 9443}
-HTTP_PORTS = {80, 443, 8000, 8080, 8443, 9443}
+TLS_PORTS: set[int] = {443, 465, 636, 853, 993, 995, 3389, 5432, 6379, 8443, 9443}
+HTTP_PORTS: set[int] = {80, 443, 8000, 8080, 8443, 9443}
 
 
 def _sanitize_banner(raw: str, max_len: int = 240) -> str:
@@ -72,10 +113,50 @@ def _sanitize_banner(raw: str, max_len: int = 240) -> str:
 
 
 def _validate_port(port: int) -> int:
-    val = int(port)
-    if val < 1 or val > 65535:
+    if isinstance(port, bool) or not isinstance(port, int):
+        raise ValueError(f"Puerto TCP inválido: {port!r}")
+    if port < 1 or port > 65535:
         raise ValueError(f"Puerto TCP fuera de rango válido (1-65535): {port}")
-    return val
+    return port
+
+
+def _infer_probe_mitre_techniques(
+    state: PortState,
+    port: int,
+    banner_text: str | None,
+    extra: dict[str, Any],
+) -> list[str]:
+    """Determina técnicas MITRE ATT&CK en memoria a partir del estado y telemetría de sonda."""
+    techs: list[str] = []
+    if state == PortState.CONFIRMED_OPEN:
+        techs.append(MitreTechnique.NETWORK_SERVICE_DISCOVERY.id)
+
+    if port in HTTP_PORTS or (banner_text and any(k in banner_text.upper() for k in ("HTTP", "SSH", "FTP", "SMB"))):
+        techs.append(MitreTechnique.EXPLOIT_PUBLIC_FACING_APPLICATION.id)
+
+    tls_audit = extra.get("tls_audit")
+    if isinstance(tls_audit, dict):
+        for t in tls_audit.get("mitre_techniques") or []:
+            t_norm = str(t).strip().upper()
+            if t_norm and t_norm not in techs:
+                techs.append(t_norm)
+
+    cbom = extra.get("cbom")
+    if isinstance(cbom, dict):
+        for t in cbom.get("mitre_techniques") or []:
+            t_norm = str(t).strip().upper()
+            if t_norm and t_norm not in techs:
+                techs.append(t_norm)
+
+    if extra.get("tls_version") and not extra.get("pqc_ready"):
+        if MitreTechnique.NETWORK_SNIFFING.id not in techs:
+            techs.append(MitreTechnique.NETWORK_SNIFFING.id)
+
+    deduped: list[str] = []
+    for item in techs:
+        if item not in deduped:
+            deduped.append(item)
+    return deduped
 
 
 def _run_coro_sync(coro: Coroutine[Any, Any, Any]) -> Any:
@@ -105,17 +186,17 @@ class HardenedPortDetector:
         anomaly_open_threshold: int = 25,
         enable_active_probe: bool = True,
         enable_tls_audit: bool = True,
-        crypto_analyzer: Optional[CBOMAnalyzer] = None,
-        tls_auditor: Optional[TLSAuditor] = None,
-        governance: Optional[Any] = None,
+        crypto_analyzer: CBOMAnalyzer | None = None,
+        tls_auditor: TLSAuditor | None = None,
+        governance: Any | None = None,
     ) -> None:
-        self.timeout = max(0.2, timeout)
-        self.banner_timeout = max(0.1, banner_timeout)
-        self.semaphore = asyncio.Semaphore(max(1, max_concurrency))
-        self.per_probe_delay = max(0.0, per_probe_delay)
-        self.anomaly_open_threshold = max(1, anomaly_open_threshold)
-        self.enable_active_probe = enable_active_probe
-        self.enable_tls_audit = enable_tls_audit
+        self.timeout = max(0.2, float(timeout))
+        self.banner_timeout = max(0.1, float(banner_timeout))
+        self.semaphore = asyncio.Semaphore(max(1, int(max_concurrency)))
+        self.per_probe_delay = max(0.0, float(per_probe_delay))
+        self.anomaly_open_threshold = max(1, int(anomaly_open_threshold))
+        self.enable_active_probe = bool(enable_active_probe)
+        self.enable_tls_audit = bool(enable_tls_audit)
         self._crypto_analyzer = crypto_analyzer or CBOMAnalyzer()
         self._tls_auditor = tls_auditor or TLSAuditor(timeout=max(2.0, self.timeout))
         self._governance = governance
@@ -126,7 +207,7 @@ class HardenedPortDetector:
         ctx.verify_mode = ssl.CERT_REQUIRED if verify else ssl.CERT_NONE
         return ctx
 
-    async def _close_writer(self, writer: Optional[asyncio.StreamWriter]) -> None:
+    async def _close_writer(self, writer: asyncio.StreamWriter | None) -> None:
         if writer is None:
             return
         writer.close()
@@ -137,11 +218,11 @@ class HardenedPortDetector:
 
     async def _open_stream(
         self, host: str, port: int
-    ) -> tuple[Optional[asyncio.StreamReader], Optional[asyncio.StreamWriter], Dict[str, Any]]:
-        meta: Dict[str, Any] = {}
+    ) -> tuple[asyncio.StreamReader | None, asyncio.StreamWriter | None, dict[str, Any]]:
+        meta: dict[str, Any] = {}
         if port in TLS_PORTS:
             for verify in (True, False):
-                writer: Optional[asyncio.StreamWriter] = None
+                writer: asyncio.StreamWriter | None = None
                 try:
                     ssl_ctx = self._build_ssl_context(verify=verify)
                     reader, writer = await asyncio.wait_for(
@@ -179,12 +260,12 @@ class HardenedPortDetector:
             await self._close_writer(writer)
             raise
 
-    async def _attach_cbom_metadata(self, host: str, port: int, meta: Dict[str, Any]) -> None:
+    async def _attach_cbom_metadata(self, host: str, port: int, meta: dict[str, Any]) -> None:
         """Ejecuta auditoría TLS/PQC profunda si está habilitada y adjunta el CBOMAsset a meta."""
         if not (meta.get("tls_version") or meta.get("cipher_suite")):
             return
 
-        observed_payload: Dict[str, Any] = {
+        observed_payload: dict[str, Any] = {
             "host": host,
             "port": port,
             "tls_version": meta.get("tls_version"),
@@ -195,7 +276,11 @@ class HardenedPortDetector:
             try:
                 tls_audit = await self._tls_auditor.audit_endpoint(host=host, port=port)
                 if getattr(tls_audit, "tls_supported", False):
-                    audit_dict = asdict(tls_audit)
+                    audit_dict = (
+                        tls_audit.to_dict()
+                        if hasattr(tls_audit, "to_dict")
+                        else asdict(tls_audit)
+                    )
                     meta["tls_audit"] = audit_dict
                     observed_payload = audit_dict
             except Exception:
@@ -215,9 +300,9 @@ class HardenedPortDetector:
             pass
 
     @staticmethod
-    def _extract_http_headers(lines: List[str], meta: Dict[str, Any]) -> Optional[str]:
+    def _extract_http_headers(lines: list[str], meta: dict[str, Any]) -> str | None:
         """Extrae banner principal y guarda cabeceras clave en meta."""
-        headers_map: Dict[str, str] = {}
+        headers_map: dict[str, str] = {}
         for ln in lines[1:]:
             if ":" in ln:
                 k, v = ln.split(":", 1)
@@ -243,8 +328,8 @@ class HardenedPortDetector:
         port: int,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
-        meta: Dict[str, Any],
-    ) -> Optional[str]:
+        meta: dict[str, Any],
+    ) -> str | None:
         try:
             data = await asyncio.wait_for(reader.read(256), timeout=self.banner_timeout)
             if data:
@@ -306,8 +391,8 @@ class HardenedPortDetector:
                 await asyncio.sleep(self.per_probe_delay)
 
             start = time.perf_counter()
-            writer: Optional[asyncio.StreamWriter] = None
-            extra: Dict[str, Any] = {}
+            writer: asyncio.StreamWriter | None = None
+            extra: dict[str, Any] = {}
 
             try:
                 reader, writer, extra = await self._open_stream(host=clean_host, port=clean_port)
@@ -331,6 +416,12 @@ class HardenedPortDetector:
                     if banner_text
                     else "Conexión TCP completada sin banner inicial."
                 )
+                mitre_techs = _infer_probe_mitre_techniques(
+                    state=PortState.CONFIRMED_OPEN,
+                    port=clean_port,
+                    banner_text=banner_text,
+                    extra=extra,
+                )
                 return PortProbeResult(
                     host=clean_host,
                     port=clean_port,
@@ -339,6 +430,7 @@ class HardenedPortDetector:
                     banner=banner_text,
                     evidence_confirmed=evidence_confirmed,
                     detail=detail,
+                    mitre_techniques=mitre_techs,
                     extra=extra,
                 )
             except ConnectionRefusedError as exc:
@@ -350,6 +442,7 @@ class HardenedPortDetector:
                     latency_ms=latency_ms,
                     evidence_confirmed=True,
                     detail=f"Rechazo explícito de conexión: {exc}",
+                    mitre_techniques=[],
                     extra=extra,
                 )
             except (asyncio.TimeoutError, TimeoutError) as exc:
@@ -361,6 +454,7 @@ class HardenedPortDetector:
                     latency_ms=latency_ms,
                     evidence_confirmed=False,
                     detail=f"Timeout / sin respuesta concluyente: {exc or 'timeout'}",
+                    mitre_techniques=[],
                     extra=extra,
                 )
             except OSError as exc:
@@ -372,17 +466,18 @@ class HardenedPortDetector:
                     latency_ms=latency_ms,
                     evidence_confirmed=False,
                     detail=f"Respuesta de red no concluyente (OS/filtrado): {exc}",
+                    mitre_techniques=[],
                     extra=extra,
                 )
             finally:
                 await self._close_writer(writer)
 
-    async def scan_ports(self, host: str, ports: List[int]) -> ScanSummary:
+    async def scan_ports(self, host: str, ports: list[int]) -> ScanSummary:
         clean_host = (host or "").strip()
         if not clean_host:
             raise ValueError("El parámetro 'host' no puede estar vacío.")
 
-        valid_ports: List[int] = []
+        valid_ports: list[int] = []
         for p in dict.fromkeys(ports):
             try:
                 valid_ports.append(_validate_port(p))
@@ -393,8 +488,16 @@ class HardenedPortDetector:
         results = await asyncio.gather(*tasks)
 
         confirmed_open = [r for r in results if r.state == PortState.CONFIRMED_OPEN]
-        filtered_or_ambiguous = [r for r in results if r.state == PortState.FILTERED_OR_AMBIGUOUS]
+        filtered_or_ambiguous = [
+            r for r in results if r.state == PortState.FILTERED_OR_AMBIGUOUS
+        ]
         closed = [r for r in results if r.state == PortState.CLOSED]
+
+        summary_mitre: list[str] = []
+        for item in confirmed_open:
+            for t in item.mitre_techniques:
+                if t not in summary_mitre:
+                    summary_mitre.append(t)
 
         no_banner_open = sum(1 for r in confirmed_open if not r.banner)
         edge_anomaly = (
@@ -417,8 +520,9 @@ class HardenedPortDetector:
             anomaly_reason=anomaly_reason,
             total_scanned=len(valid_ports),
             scope_verified=True,
+            mitre_techniques=summary_mitre,
         )
 
-    def scan_ports_sync(self, host: str, ports: List[int]) -> ScanSummary:
+    def scan_ports_sync(self, host: str, ports: list[int]) -> ScanSummary:
         """Ejecuta scan_ports de forma síncrona para integraciones no asíncronas."""
         return _run_coro_sync(self.scan_ports(host=host, ports=ports))
