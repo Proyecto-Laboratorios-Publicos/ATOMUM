@@ -1,34 +1,75 @@
-from typing import Dict, List
+from security.mitre.tactics import MitreTactic
+from security.mitre.techniques import MitreTechnique
 
 
 class MitreMapping:
-    """Gestiona el mapeo entre las tácticas de MITRE ATT&CK, sus técnicas correspondientes y las reglas de detección del SOC autónomo."""
+    """Gestiona el mapeo en memoria entre tácticas y técnicas de MITRE ATT&CK
+    para las reglas de detección y correlación del SOC autónomo, sin archivos satélite.
+    """
 
     def __init__(self) -> None:
-        # Mapeo completo y estructurado de Tácticas a Técnicas críticas
-        self.mappings: Dict[str, List[str]] = {
-            "TA0003": ["T1003", "T1098", "T1547"],  # Persistence
-            "TA0004": ["T1068", "T1078", "T1548"],  # Privilege Escalation
-            "TA0005": ["T1083", "T1027", "T1562"],  # Defense Evasion
-            "TA0007": ["T1082", "T1071", "T1012"],  # Discovery
-            "TA0009": ["T1213", "T1005", "T1114"],  # Collection
-            "TA0040": ["T1531", "T1490"],  # Impact
-            "TA0002": ["T1596", "T1204"],  # Execution
+        self.mappings: dict[str, list[str]] = {
+            MitreTactic.INITIAL_ACCESS.id: [MitreTechnique.EXPLOIT_PUBLIC_FACING_APPLICATION.id],
+            MitreTactic.PERSISTENCE.id: [
+                MitreTechnique.VALID_ACCOUNTS.id,
+                MitreTechnique.ACCOUNT_MANIPULATION.id,
+                MitreTechnique.CREATE_OR_MODIFY_SYSTEM_PROCESS.id,
+                MitreTechnique.BOOT_OR_LOGON_AUTORUN_EXECUTION.id,
+            ],
+            MitreTactic.PRIVILEGE_ESCALATION.id: [
+                MitreTechnique.EXPLOITATION_FOR_PRIVILEGE_ESCALATION.id,
+                MitreTechnique.VALID_ACCOUNTS.id,
+            ],
+            MitreTactic.DEFENSE_EVASION.id: [
+                MitreTechnique.MODIFY_REGISTRY.id,
+                MitreTechnique.IMPAIR_DEFENSES.id,
+                MitreTechnique.OBFUSCATED_FILES_OR_INFORMATION.id,
+            ],
+            MitreTactic.CREDENTIAL_ACCESS.id: [
+                MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id,
+            ],
+            MitreTactic.DISCOVERY.id: [
+                MitreTechnique.NETWORK_SERVICE_DISCOVERY.id,
+                MitreTechnique.SYSTEM_INFORMATION_DISCOVERY.id,
+                MitreTechnique.QUERY_REGISTRY.id,
+            ],
+            MitreTactic.COLLECTION.id: [
+                MitreTechnique.NETWORK_SNIFFING.id,
+            ],
         }
 
-    def get_techniques(self, tactic_id: str) -> List[str]:
-        """Obtiene una lista de técnicas mapeadas a una táctica específica."""
-        return self.mappings.get(tactic_id, [])
+    @staticmethod
+    def _normalize_id(item_id: str) -> str:
+        return item_id.strip().upper()
+
+    def get_techniques(self, tactic_id: str) -> list[str]:
+        """Obtiene una copia de las técnicas mapeadas a una táctica específica."""
+        normalized_tactic = self._normalize_id(tactic_id)
+        return list(self.mappings.get(normalized_tactic, []))
 
     def map_tactic_to_technique(self, tactic_id: str, technique_id: str) -> bool:
         """Verifica si una técnica pertenece a una táctica dada."""
-        return technique_id in self.mappings.get(tactic_id, [])
+        normalized_tactic = self._normalize_id(tactic_id)
+        normalized_technique = self._normalize_id(technique_id)
+        return normalized_technique in self.mappings.get(normalized_tactic, [])
 
-    def add_mapping(self, tactic_id: str, technique_ids: List[str]) -> None:
-        """Permite agregar dinámicamente nuevas relaciones durante la ejecución."""
-        if tactic_id in self.mappings:
-            self.mappings[tactic_id].extend(
-                [t for t in technique_ids if t not in self.mappings[tactic_id]]
-            )
-        else:
-            self.mappings[tactic_id] = technique_ids
+    def get_tactics_for_technique(self, technique_id: str) -> list[str]:
+        """Devuelve los IDs de tácticas que incluyen una técnica dada."""
+        normalized_technique = self._normalize_id(technique_id)
+        return [
+            tactic_id
+            for tactic_id, techniques in self.mappings.items()
+            if normalized_technique in techniques
+        ]
+
+    def add_mapping(self, tactic_id: str, technique_ids: list[str]) -> None:
+        """Agrega o amplía relaciones táctica-técnica en memoria sin duplicados."""
+        normalized_tactic = self._normalize_id(tactic_id)
+        if not normalized_tactic:
+            return
+
+        current = self.mappings.setdefault(normalized_tactic, [])
+        for raw_id in technique_ids:
+            normalized_technique = self._normalize_id(raw_id)
+            if normalized_technique and normalized_technique not in current:
+                current.append(normalized_technique)
