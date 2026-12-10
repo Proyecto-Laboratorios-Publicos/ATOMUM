@@ -1,9 +1,12 @@
 from enum import Enum
-from typing import Tuple
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from .techniques import MitreTechnique
 
 
 class MitreTactic(Enum):
-    """Representa las tácticas de MITRE ATT&CK con sus identificadores oficiales."""
+    """Representa las tácticas oficiales de MITRE ATT&CK con sus identificadores."""
 
     RECONNAISSANCE = ("Reconnaissance", "TA0043")
     RESOURCE_DEVELOPMENT = ("Resource Development", "TA0042")
@@ -27,6 +30,27 @@ class MitreTactic(Enum):
     @property
     def id(self) -> str:
         return self.tactic_id
+
+    @classmethod
+    def from_id(cls, tactic_id: str) -> Optional["MitreTactic"]:
+        normalized = tactic_id.strip().upper()
+        for member in cls:
+            if member.tactic_id == normalized:
+                return member
+        return None
+
+    @classmethod
+    def from_name(cls, name: str) -> Optional["MitreTactic"]:
+        normalized = name.strip().lower()
+        for member in cls:
+            if member.value.lower() == normalized or member.name.lower() == normalized:
+                return member
+        return None
+
+    def techniques(self) -> list["MitreTechnique"]:
+        from .techniques import MitreTechnique
+
+        return MitreTechnique.for_tactic(self.value)
 
     def __str__(self) -> str:
         return f"{self.value} ({self.tactic_id})"
