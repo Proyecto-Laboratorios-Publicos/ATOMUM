@@ -1,9 +1,12 @@
-"""
-Auditoría pasiva/no intrusiva de higiene web para ATOMUM:
-- Cabeceras de seguridad HTTP (HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy).
-- Verificación de redirección HTTP (80) -> HTTPS (443) y fuga de versiones en cabeceras.
+"""Auditoría pasiva/no intrusiva de higiene web para ATOMUM.
+
+Evalúa:
+- Cabeceras de seguridad HTTP (HSTS, CSP, X-Frame-Options, X-Content-Type-Options,
+  Referrer-Policy, Permissions-Policy).
+- Verificación de redirección HTTP -> HTTPS y fuga de versiones en cabeceras.
 - Fallback automático al vhost del certificado (ej. www.<dominio>) si el dominio raíz responde 404.
 - Consulta estándar de /.well-known/security.txt (RFC 9116) y /robots.txt.
+- Mapeo determinista a técnicas MITRE ATT&CK en memoria sin archivos satélite.
 """
 
 from __future__ import annotations
@@ -11,12 +14,19 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import ssl
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 from urllib import error as url_error
 from urllib import request as url_request
 
+from security.mitre import MitreTechnique
 
-SECURITY_HEADERS_CHECKLIST: List[Tuple[str, str, str]] = [
+__all__ = [
+    "SECURITY_HEADERS_CHECKLIST",
+    "WebHygieneFinding",
+    "WebHygieneAuditor",
+]
+
+SECURITY_HEADERS_CHECKLIST: list[tuple[str, str, str]] = [
     (
         "strict-transport-security",
         "HSTS (Strict-Transport-Security)",
@@ -49,28 +59,52 @@ SECURITY_HEADERS_CHECKLIST: List[Tuple[str, str, str]] = [
     ),
 ]
 
+_DEFAULT_WEB_PORTS: set[int] = {
+    80,
+    81,
+    85,
+    443,
+    3000,
+    3001,
+    5000,
+    8000,
+    8008,
+    8080,
+    8081,
+    8443,
+    8888,
+    9000,
+    9090,
+    9443,
+}
+
+_HTTPS_PORTS: set[int] = {443, 8443, 9443}
+
 
 @dataclass
 class WebHygieneFinding:
     target: str
     scheme: str
     port: int
-    audited_host: Optional[str] = None
-    status_code: Optional[int] = None
-    final_url: Optional[str] = None
+    audited_host: str | None = None
+    status_code: int | None = None
+    final_url: str | None = None
     redirects_to_https: bool = False
-    server_header: Optional[str] = None
-    powered_by_header: Optional[str] = None
-    present_headers: Dict[str, str] = field(default_factory=dict)
-    missing_headers: List[str] = field(default_factory=list)
+    server_header: str | None = None
+    powered_by_header: str | None = None
+    present_headers: dict[str, str] = field(default_factory=dict)
+    missing_headers: list[str] = field(default_factory=list)
     security_txt_found: bool = False
-    security_txt_preview: List[str] = field(default_factory=list)
+    security_txt_preview: list[str] = field(default_factory=list)
     robots_txt_found: bool = False
-    robots_disallow_sample: List[str] = field(default_factory=list)
-    risk_notes: List[str] = field(default_factory=list)
-    error: Optional[str] = None
+    robots_disallow_sample: list[str] = field(default_factory=list)
+    mitre_techniques: list[str] = field(default_factory=list)
+    severity: str = "info"
+    hygiene_score: float = 100.0
+    risk_notes: list[str] = field(default_factory=list)
+    error: str | None = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "target": self.target,
             "audited_host": self.audited_host or self.target,
@@ -87,13 +121,16 @@ class WebHygieneFinding:
             "security_txt_preview": self.security_txt_preview,
             "robots_txt_found": self.robots_txt_found,
             "robots_disallow_sample": self.robots_disallow_sample,
+            "mitre_techniques": self.mitre_techniques,
+            "severity": self.severity,
+            "hygiene_score": self.hygiene_score,
             "risk_notes": self.risk_notes,
             "error": self.error,
         }
 
 
 class _NoRedirectHandler(url_request.HTTPRedirectHandler):
-    """Permite inspeccionar respuestas 301/302 sin seguir redirecciones automáticamente."""
+    """Permite inspeccionar respuestas 301/302/307/308 sin seguir redirecciones."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -112,11 +149,9 @@ def _fetch_http_sync(
     timeout: float = 4.0,
     follow_redirects: bool = True,
     verify_ssl: bool = False,
-) -> Tuple[Optional[int], Dict[str, str], str, str]:
+) -> tuple[int | None, dict[str, str], str, str]:
     """Realiza una petición GET segura y retorna (status, headers_lower, body_text, final_url)."""
-    handlers: List[Any] = []
-    ssl_ctx = _build_ssl_context(verify_ssl=verify_ssl)
-    handlers.append(url_request.HTTPSHandler(context=ssl_ctx))
+    handlers: list[Any] = [url_request.HTTPSHandler(context=_build_ssl_context(verify_ssl=verify_ssl))]
     if not follow_redirects:
         handlers.append(_NoRedirectHandler())
 
@@ -137,8 +172,7 @@ def _fetch_http_sync(
             final_url = resp.geturl() or url
             raw_headers = dict(resp.headers.items()) if resp.headers else {}
             headers_lower = {k.lower(): v for k, v in raw_headers.items()}
-            body_bytes = resp.read(16384)
-            body_text = body_bytes.decode("utf-8", errors="replace")
+            body_text = resp.read(16384).decode("utf-8", errors="replace")
             return status, headers_lower, body_text, final_url
     except url_error.HTTPError as http_err:
         status = http_err.code
@@ -154,13 +188,52 @@ def _fetch_http_sync(
         return None, {}, "", url
 
 
+def _classify_hygiene_and_mitre(finding: WebHygieneFinding, use_https: bool) -> None:
+    """Calcula puntuación de higiene, severidad y técnicas MITRE ATT&CK en memoria."""
+    techniques: list[str] = [MitreTechnique.NETWORK_SERVICE_DISCOVERY.id]
+    penalty = 0.0
+
+    if not use_https and not finding.redirects_to_https:
+        penalty += 25.0
+        techniques.append(MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id)
+
+    if finding.server_header or finding.powered_by_header:
+        penalty += 10.0
+        techniques.append(MitreTechnique.EXPLOIT_PUBLIC_FACING_APPLICATION.id)
+
+    if finding.missing_headers:
+        penalty += min(45.0, float(len(finding.missing_headers)) * 9.0)
+        if any("HSTS" in h for h in finding.missing_headers):
+            techniques.append(MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id)
+        if any("CSP" in h or "X-Frame-Options" in h for h in finding.missing_headers):
+            techniques.append(MitreTechnique.EXPLOIT_PUBLIC_FACING_APPLICATION.id)
+
+    deduped_techs: list[str] = []
+    for tech in techniques:
+        if tech not in deduped_techs:
+            deduped_techs.append(tech)
+
+    finding.mitre_techniques = deduped_techs
+    finding.hygiene_score = round(max(0.0, 100.0 - penalty), 1)
+
+    if finding.hygiene_score < 50.0:
+        finding.severity = "high"
+    elif finding.hygiene_score < 80.0:
+        finding.severity = "medium"
+    elif finding.hygiene_score < 95.0:
+        finding.severity = "low"
+    else:
+        finding.severity = "info"
+
+
 def _audit_endpoint_sync(
     host: str,
     port: int,
     use_https: bool,
     timeout: float = 4.0,
     check_governance_files: bool = True,
-    fallback_vhost: Optional[str] = None,
+    fallback_vhost: str | None = None,
+    verify_ssl: bool = False,
 ) -> WebHygieneFinding:
     scheme = "https" if use_https else "http"
     default_port = 443 if use_https else 80
@@ -171,15 +244,13 @@ def _audit_endpoint_sync(
         else f"{scheme}://{effective_host}:{port}"
     )
 
-    # 1. Petición sin seguir redirección para detectar 301/302 hacia HTTPS en HTTP
     status_raw, headers_raw, _body_raw, _ = _fetch_http_sync(
         url=base_url,
         timeout=timeout,
         follow_redirects=False,
+        verify_ssl=verify_ssl,
     )
 
-    # Si el dominio raíz devuelve 404 (vhost no configurado en raíz) y existe un CN alternativo
-    # (ej. www.dominio.com), reintentar contra el vhost del certificado
     clean_fallback = (fallback_vhost or "").strip().lstrip("*.")
     if (
         status_raw == 404
@@ -195,6 +266,7 @@ def _audit_endpoint_sync(
             url=fb_url,
             timeout=timeout,
             follow_redirects=False,
+            verify_ssl=verify_ssl,
         )
         if fb_status is not None and fb_status != 404:
             effective_host = clean_fallback
@@ -221,11 +293,11 @@ def _audit_endpoint_sync(
     ):
         finding.redirects_to_https = True
 
-    # 2. Petición siguiendo redirección para auditar cabeceras efectivas
     status_eff, headers_eff, _body_eff, final_url = _fetch_http_sync(
         url=base_url,
         timeout=timeout,
         follow_redirects=True,
+        verify_ssl=verify_ssl,
     )
     headers_map = headers_eff or headers_raw
     finding.status_code = status_eff if status_eff is not None else status_raw
@@ -245,12 +317,15 @@ def _audit_endpoint_sync(
     if not use_https and not finding.redirects_to_https and not str(final_url).startswith("https://"):
         finding.risk_notes.append("Puerto HTTP sin redirección estricta hacia HTTPS")
 
-    # 3. Evaluación de cabeceras de seguridad
     for header_key, label, _desc in SECURITY_HEADERS_CHECKLIST:
         if header_key in headers_map:
             finding.present_headers[label] = headers_map[header_key]
         else:
-            if header_key == "strict-transport-security" and not use_https and not finding.redirects_to_https:
+            if (
+                header_key == "strict-transport-security"
+                and not use_https
+                and not finding.redirects_to_https
+            ):
                 continue
             finding.missing_headers.append(label)
 
@@ -259,13 +334,13 @@ def _audit_endpoint_sync(
             f"Cabeceras de seguridad ausentes: {', '.join(finding.missing_headers)}"
         )
 
-    # 4. Archivos públicos de gobernanza (/security.txt y /robots.txt)
     if check_governance_files and (finding.status_code or 500) < 400:
         sec_url = f"{base_url}/.well-known/security.txt"
         sec_status, _sec_hdrs, sec_body, _ = _fetch_http_sync(
             url=sec_url,
             timeout=min(timeout, 3.0),
             follow_redirects=True,
+            verify_ssl=verify_ssl,
         )
         if sec_status == 200 and sec_body.strip():
             finding.security_txt_found = True
@@ -280,6 +355,7 @@ def _audit_endpoint_sync(
             url=robots_url,
             timeout=min(timeout, 3.0),
             follow_redirects=True,
+            verify_ssl=verify_ssl,
         )
         if rob_status == 200 and rob_body.strip():
             finding.robots_txt_found = True
@@ -290,44 +366,43 @@ def _audit_endpoint_sync(
             ]
             finding.robots_disallow_sample = disallow_lines[:8]
 
+    _classify_hygiene_and_mitre(finding=finding, use_https=use_https)
     return finding
 
 
 class WebHygieneAuditor:
     """Ejecutor asíncrono no intrusivo para higiene HTTP/HTTPS en puertos web detectados."""
 
-    def __init__(self, timeout: float = 4.0) -> None:
+    def __init__(self, timeout: float = 4.0, verify_ssl: bool = False) -> None:
         self.timeout = max(1.0, timeout)
+        self.verify_ssl = bool(verify_ssl)
 
     async def audit_ports(
         self,
         host: str,
-        open_ports: List[int],
-        tls_ports_detected: Optional[List[int]] = None,
-        fallback_vhost: Optional[str] = None,
-    ) -> List[WebHygieneFinding]:
+        open_ports: list[int],
+        tls_ports_detected: list[int] | None = None,
+        fallback_vhost: str | None = None,
+    ) -> list[WebHygieneFinding]:
         tls_set = set(tls_ports_detected or [])
         web_candidates = [
             p
             for p in sorted(set(open_ports))
-            if p in {80, 81, 85, 443, 3000, 3001, 5000, 8000, 8008, 8080, 8081, 8443, 8888, 9000, 9090, 9443}
-            or p in tls_set
+            if p in _DEFAULT_WEB_PORTS or p in tls_set
         ]
         if not web_candidates:
             return []
 
-        # Inferir www.<host> como fallback si no se pasó explícitamente y host no empieza con www.
         effective_fallback = fallback_vhost
         if not effective_fallback and "." in host and not host.lower().startswith("www."):
             effective_fallback = f"www.{host}"
 
         loop = asyncio.get_running_loop()
-        tasks = []
-        # Priorizar HTTPS para consultar security.txt/robots.txt en el endpoint cifrado si existe
-        has_https_candidate = any((p in {443, 8443, 9443}) or (p in tls_set) for p in web_candidates)
+        has_https_candidate = any((p in _HTTPS_PORTS) or (p in tls_set) for p in web_candidates)
 
+        tasks = []
         for idx, port in enumerate(web_candidates):
-            use_https = (port in {443, 8443, 9443}) or (port in tls_set)
+            use_https = (port in _HTTPS_PORTS) or (port in tls_set)
             should_check_gov = use_https if has_https_candidate else (idx == 0)
             tasks.append(
                 loop.run_in_executor(
@@ -339,11 +414,12 @@ class WebHygieneAuditor:
                     self.timeout,
                     should_check_gov,
                     effective_fallback,
+                    self.verify_ssl,
                 )
             )
 
         raw_findings = await asyncio.gather(*tasks, return_exceptions=True)
-        results: List[WebHygieneFinding] = []
+        results: list[WebHygieneFinding] = []
         for item in raw_findings:
             if isinstance(item, WebHygieneFinding) and item.error is None:
                 results.append(item)
