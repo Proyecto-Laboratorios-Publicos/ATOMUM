@@ -1,4 +1,11 @@
-"""Módulo de correlación MITRE ATT&CK en memoria para el SOC autónomo de ATOMUM."""
+"""Módulo de correlación MITRE ATT&CK en memoria para el SOC autónomo de ATOMUM.
+
+Expone:
+- `MitreTactic`: tácticas oficiales de MITRE ATT&CK (`TAxxxx`).
+- `MitreTechnique`: técnicas normalizadas en memoria (`Txxxx`) con su táctica asociada.
+- `MitreMapping`: relaciones táctica-técnica en memoria sin archivos satélite.
+- `SecurityAnalyzer`: orquestador de correlación y recomendaciones preliminares.
+"""
 
 from .mappings import MitreMapping
 from .securityanalyzer import SecurityAnalyzer
