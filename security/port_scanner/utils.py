@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Iterable
 import ipaddress
 import socket
 from urllib.parse import urlparse
@@ -17,13 +19,14 @@ from security.mitre import MitreTechnique
 __all__ = [
     "DEFAULT_TLS_PORTS",
     "validate_target",
+    "validate_target_async",
     "parse_port_range",
     "is_tls_candidate_port",
     "get_scan_mitre_techniques",
 ]
 
 # Redes adicionales sensibles que deben bloquearse en auditorías externas
-_EXTRA_FORBIDDEN_NETWORKS = (
+_EXTRA_FORBIDDEN_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
     ipaddress.ip_network("100.64.0.0/10"),      # Carrier-Grade NAT (RFC 6598)
     ipaddress.ip_network("169.254.0.0/16"),     # Link-Local / Cloud Instance Metadata (AWS/GCP/Azure)
     ipaddress.ip_network("192.0.0.0/24"),       # IETF Protocol Assignments
@@ -32,8 +35,28 @@ _EXTRA_FORBIDDEN_NETWORKS = (
     ipaddress.ip_network("fc00::/7"),           # IPv6 Unique Local Address (ULA)
 )
 
+_LOCAL_HOSTNAMES: set[str] = {
+    "localhost",
+    "localhost.localdomain",
+    "ip6-localhost",
+    "ip6-loopback",
+}
+
+_LOCAL_SUFFIXES: tuple[str, ...] = (
+    ".local",
+    ".internal",
+    ".localhost",
+    ".lan",
+    ".home",
+    ".arpa",
+)
+
 # Puertos estándar con TLS implícito compartidos por core.py, detector.py y ui.py
 DEFAULT_TLS_PORTS: set[int] = {443, 465, 636, 853, 993, 995, 3389, 5432, 6379, 8443, 9443}
+
+
+def _strip_zone_id(host_or_ip: str) -> str:
+    return host_or_ip.split("%", 1)[0].strip() if "%" in host_or_ip else host_or_ip.strip()
 
 
 def _normalize_target_input(target: str) -> str:
@@ -47,27 +70,30 @@ def _normalize_target_input(target: str) -> str:
     if "://" in cleaned:
         parsed = urlparse(cleaned)
         if parsed.hostname:
-            return parsed.hostname.strip().rstrip(".")
+            return _strip_zone_id(parsed.hostname).rstrip(".")
 
     if cleaned.startswith("[") and "]" in cleaned:
-        return cleaned[1 : cleaned.index("]")].strip()
+        host_inside = cleaned[1 : cleaned.index("]")].strip()
+        return _strip_zone_id(host_inside).rstrip(".")
 
+    # Si contiene '/', verificar primero si es una notación CIDR válida; si no, tomar el host
     if "/" in cleaned:
         try:
             ipaddress.ip_network(cleaned, strict=False)
-            return cleaned
+            return _strip_zone_id(cleaned)
         except ValueError:
             cleaned = cleaned.split("/", 1)[0].strip()
 
+    # Solo un ':' indica host:puerto (en IPv6 hay múltiples ':')
     if cleaned.count(":") == 1 and not cleaned.endswith(":"):
         host_part, port_part = cleaned.rsplit(":", 1)
         if port_part.isdigit():
             cleaned = host_part.strip()
 
-    return cleaned.rstrip(".")
+    return _strip_zone_id(cleaned).rstrip(".")
 
 
-def _is_forbidden_ip(ip_obj: ipaddress._BaseAddress) -> bool:
+def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Indica si una dirección IP (o su equivalente IPv4 mapeada) viola la política anti-SSRF."""
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         if _is_forbidden_ip(ip_obj.ipv4_mapped):
@@ -104,9 +130,7 @@ def validate_target(target: str) -> tuple[bool, str]:
         return False, "El objetivo ingresado no contiene un host válido."
 
     lowered = normalized.lower()
-    if lowered in {"localhost", "localhost.localdomain"} or lowered.endswith(
-        (".local", ".internal", ".localhost", ".lan", ".home")
-    ):
+    if lowered in _LOCAL_HOSTNAMES or lowered.endswith(_LOCAL_SUFFIXES):
         return (
             False,
             f"Objetivo bloqueado por seguridad (SSRF Shield): el dominio '{normalized}' pertenece a un espacio local/interno.",
@@ -142,10 +166,8 @@ def validate_target(target: str) -> tuple[bool, str]:
     try:
         addr_info = socket.getaddrinfo(normalized, None, type=socket.SOCK_STREAM)
         for item in addr_info:
-            ip_str = item[4][0]
-            if "%" in ip_str:
-                ip_str = ip_str.split("%", 1)[0]
-            if ip_str not in resolved_ips:
+            ip_str = _strip_zone_id(str(item[4][0]))
+            if ip_str and ip_str not in resolved_ips:
                 resolved_ips.append(ip_str)
     except (socket.gaierror, UnicodeError):
         return False, f"No se pudo resolver el hostname o IP: {normalized}"
@@ -176,12 +198,27 @@ def validate_target(target: str) -> tuple[bool, str]:
     return True, preferred_ip
 
 
-def parse_port_range(port_input: str) -> list[int]:
-    """Parsea un string de puertos (ej: '80,443,8000-8010') a enteros únicos (1-65535)."""
-    if not isinstance(port_input, str) or not port_input.strip():
+async def validate_target_async(target: str) -> tuple[bool, str]:
+    """Versión asíncrona no bloqueante de validate_target."""
+    return await asyncio.to_thread(validate_target, target)
+
+
+def parse_port_range(port_input: str | Iterable[int] | None) -> list[int]:
+    """Parsea un string de puertos (ej: '80,443,8000-8010') o iterable a enteros únicos (1-65535)."""
+    if port_input is None:
         return []
 
     ports: set[int] = set()
+
+    if not isinstance(port_input, str):
+        for item in port_input:
+            if not isinstance(item, bool) and isinstance(item, int) and 1 <= item <= 65535:
+                ports.add(item)
+        return sorted(ports)
+
+    if not port_input.strip():
+        return []
+
     for part in port_input.split(","):
         token = part.strip()
         if not token:
@@ -213,13 +250,17 @@ def parse_port_range(port_input: str) -> list[int]:
 
 def is_tls_candidate_port(port: int) -> bool:
     """Indica si un puerto TCP es candidato estándar para auditoría TLS / Post-Cuántica."""
-    return not isinstance(port, bool) and port in DEFAULT_TLS_PORTS
+    return not isinstance(port, bool) and isinstance(port, int) and port in DEFAULT_TLS_PORTS
 
 
 def get_scan_mitre_techniques(ports: list[int] | None = None) -> list[str]:
     """Devuelve técnicas MITRE ATT&CK asociadas al escaneo de puertos y TLS en memoria."""
     techniques: list[str] = [MitreTechnique.NETWORK_SERVICE_DISCOVERY.id]
     if ports and any(is_tls_candidate_port(p) for p in ports):
-        techniques.append(MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id)
-        techniques.append(MitreTechnique.NETWORK_SNIFFING.id)
+        for tech_id in (
+            MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id,
+            MitreTechnique.NETWORK_SNIFFING.id,
+        ):
+            if tech_id not in techniques:
+                techniques.append(tech_id)
     return techniques
