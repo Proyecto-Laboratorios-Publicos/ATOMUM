@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 import ssl
 from typing import Any
 from urllib import error as url_error
+from urllib import parse as url_parse
 from urllib import request as url_request
 
 from security.mitre import MitreTechnique
@@ -79,6 +80,7 @@ _DEFAULT_WEB_PORTS: set[int] = {
 }
 
 _HTTPS_PORTS: set[int] = {443, 8443, 9443}
+_REDIRECT_CODES: set[int] = {301, 302, 307, 308}
 
 
 @dataclass
@@ -188,6 +190,11 @@ def _fetch_http_sync(
         return None, {}, "", url
 
 
+def _looks_like_html_error_page(body: str) -> bool:
+    sample = (body or "").lstrip()[:250].lower()
+    return sample.startswith(("<!doctype html", "<html", "<head", "<body"))
+
+
 def _classify_hygiene_and_mitre(finding: WebHygieneFinding, use_https: bool) -> None:
     """Calcula puntuación de higiene, severidad y técnicas MITRE ATT&CK en memoria."""
     techniques: list[str] = [MitreTechnique.NETWORK_SERVICE_DISCOVERY.id]
@@ -205,7 +212,7 @@ def _classify_hygiene_and_mitre(finding: WebHygieneFinding, use_https: bool) -> 
         penalty += min(45.0, float(len(finding.missing_headers)) * 9.0)
         if any("HSTS" in h for h in finding.missing_headers):
             techniques.append(MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id)
-        if any("CSP" in h or "X-Frame-Options" in h for h in finding.missing_headers):
+        if any(("CSP" in h or "X-Frame-Options" in h) for h in finding.missing_headers):
             techniques.append(MitreTechnique.EXPLOIT_PUBLIC_FACING_APPLICATION.id)
 
     deduped_techs: list[str] = []
@@ -244,7 +251,7 @@ def _audit_endpoint_sync(
         else f"{scheme}://{effective_host}:{port}"
     )
 
-    status_raw, headers_raw, _body_raw, _ = _fetch_http_sync(
+    status_raw, headers_raw, _body_raw, final_raw = _fetch_http_sync(
         url=base_url,
         timeout=timeout,
         follow_redirects=False,
@@ -262,7 +269,7 @@ def _audit_endpoint_sync(
             if port == default_port
             else f"{scheme}://{clean_fallback}:{port}"
         )
-        fb_status, fb_headers, _fb_body, _ = _fetch_http_sync(
+        fb_status, fb_headers, _fb_body, fb_final = _fetch_http_sync(
             url=fb_url,
             timeout=timeout,
             follow_redirects=False,
@@ -273,6 +280,7 @@ def _audit_endpoint_sync(
             base_url = fb_url
             status_raw = fb_status
             headers_raw = fb_headers
+            final_raw = fb_final
 
     finding = WebHygieneFinding(
         target=host,
@@ -286,22 +294,31 @@ def _audit_endpoint_sync(
         return finding
 
     location_hdr = headers_raw.get("location", "")
+    resolved_location = url_parse.urljoin(base_url, location_hdr) if location_hdr else ""
     if (
         not use_https
-        and status_raw in {301, 302, 307, 308}
-        and location_hdr.lower().startswith("https://")
+        and status_raw in _REDIRECT_CODES
+        and resolved_location.lower().startswith("https://")
     ):
         finding.redirects_to_https = True
 
-    status_eff, headers_eff, _body_eff, final_url = _fetch_http_sync(
-        url=base_url,
-        timeout=timeout,
-        follow_redirects=True,
-        verify_ssl=verify_ssl,
-    )
-    headers_map = headers_eff or headers_raw
-    finding.status_code = status_eff if status_eff is not None else status_raw
-    finding.final_url = final_url
+    if status_raw in _REDIRECT_CODES:
+        status_eff, headers_eff, _body_eff, final_url = _fetch_http_sync(
+            url=base_url,
+            timeout=timeout,
+            follow_redirects=True,
+            verify_ssl=verify_ssl,
+        )
+        headers_map = headers_eff or headers_raw
+        finding.status_code = status_eff if status_eff is not None else status_raw
+        finding.final_url = final_url or resolved_location or base_url
+    else:
+        headers_map = headers_raw
+        finding.status_code = status_raw
+        finding.final_url = final_raw or base_url
+
+    if not use_https and not finding.redirects_to_https and str(finding.final_url).lower().startswith("https://"):
+        finding.redirects_to_https = True
 
     if effective_host.lower() != host.lower():
         finding.risk_notes.append(f"Vhost resuelto vía CN certificado: {effective_host}")
@@ -314,7 +331,7 @@ def _audit_endpoint_sync(
     if finding.powered_by_header:
         finding.risk_notes.append(f"Cabecera X-Powered-By expuesta: {finding.powered_by_header}")
 
-    if not use_https and not finding.redirects_to_https and not str(final_url).startswith("https://"):
+    if not use_https and not finding.redirects_to_https:
         finding.risk_notes.append("Puerto HTTP sin redirección estricta hacia HTTPS")
 
     for header_key, label, _desc in SECURITY_HEADERS_CHECKLIST:
@@ -342,7 +359,7 @@ def _audit_endpoint_sync(
             follow_redirects=True,
             verify_ssl=verify_ssl,
         )
-        if sec_status == 200 and sec_body.strip():
+        if sec_status == 200 and sec_body.strip() and not _looks_like_html_error_page(sec_body):
             finding.security_txt_found = True
             finding.security_txt_preview = [
                 ln.strip()
@@ -357,13 +374,15 @@ def _audit_endpoint_sync(
             follow_redirects=True,
             verify_ssl=verify_ssl,
         )
-        if rob_status == 200 and rob_body.strip():
+        if rob_status == 200 and rob_body.strip() and not _looks_like_html_error_page(rob_body):
             finding.robots_txt_found = True
-            disallow_lines = [
-                ln.strip()
-                for ln in rob_body.splitlines()
-                if ln.strip().lower().startswith("disallow:")
-            ]
+            disallow_lines: list[str] = []
+            for ln in rob_body.splitlines():
+                stripped = ln.strip()
+                if stripped.lower().startswith("disallow:"):
+                    rule_val = stripped.split(":", 1)[1].strip()
+                    if rule_val and stripped not in disallow_lines:
+                        disallow_lines.append(stripped)
             finding.robots_disallow_sample = disallow_lines[:8]
 
     _classify_hygiene_and_mitre(finding=finding, use_https=use_https)
@@ -373,9 +392,15 @@ def _audit_endpoint_sync(
 class WebHygieneAuditor:
     """Ejecutor asíncrono no intrusivo para higiene HTTP/HTTPS en puertos web detectados."""
 
-    def __init__(self, timeout: float = 4.0, verify_ssl: bool = False) -> None:
+    def __init__(
+        self,
+        timeout: float = 4.0,
+        verify_ssl: bool = False,
+        max_concurrency: int = 8,
+    ) -> None:
         self.timeout = max(1.0, timeout)
         self.verify_ssl = bool(verify_ssl)
+        self.max_concurrency = max(1, int(max_concurrency))
 
     async def audit_ports(
         self,
@@ -397,16 +422,14 @@ class WebHygieneAuditor:
         if not effective_fallback and "." in host and not host.lower().startswith("www."):
             effective_fallback = f"www.{host}"
 
-        loop = asyncio.get_running_loop()
+        sem = asyncio.Semaphore(self.max_concurrency)
         has_https_candidate = any((p in _HTTPS_PORTS) or (p in tls_set) for p in web_candidates)
 
-        tasks = []
-        for idx, port in enumerate(web_candidates):
+        async def _run_single(idx: int, port: int) -> WebHygieneFinding:
             use_https = (port in _HTTPS_PORTS) or (port in tls_set)
             should_check_gov = use_https if has_https_candidate else (idx == 0)
-            tasks.append(
-                loop.run_in_executor(
-                    None,
+            async with sem:
+                return await asyncio.to_thread(
                     _audit_endpoint_sync,
                     host,
                     port,
@@ -416,9 +439,10 @@ class WebHygieneAuditor:
                     effective_fallback,
                     self.verify_ssl,
                 )
-            )
 
+        tasks = [_run_single(idx, port) for idx, port in enumerate(web_candidates)]
         raw_findings = await asyncio.gather(*tasks, return_exceptions=True)
+
         results: list[WebHygieneFinding] = []
         for item in raw_findings:
             if isinstance(item, WebHygieneFinding) and item.error is None:
