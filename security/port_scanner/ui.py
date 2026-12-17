@@ -78,6 +78,16 @@ def _clear_previous_scan_state() -> None:
         st.session_state.pop(key, None)
 
 
+def _safe_port_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = int(str(value).strip())
+        return num if 1 <= num <= 65535 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _classify_risk(port: int, vulns_text: str, banner_text: str = "") -> str:
     """Clasifica el riesgo combinando exposición por puerto, evidencia en capa 7, CVEs y TLS/PQC."""
     vulns_upper = vulns_text.upper()
@@ -190,6 +200,8 @@ def _extract_tls_common_name(
 ) -> str | None:
     """Extrae el Common Name (CN) del certificado TLS para usarlo como vhost alternativo."""
     for audit in tls_audits:
+        if not isinstance(audit, dict):
+            continue
         subject = str(audit.get("subject") or "")
         cn_match = re.search(r"CN=([^,/\s]+)", subject)
         if cn_match:
@@ -203,6 +215,8 @@ def _build_web_hygiene_rows(hygiene_items: list[dict[str, Any]]) -> list[dict[st
     """Convierte hallazgos de WebHygieneFinding en filas limpias para tablas y reportes."""
     rows: list[dict[str, Any]] = []
     for item in hygiene_items:
+        if not isinstance(item, dict):
+            continue
         scheme = str(item.get("scheme", "http")).upper()
         port = item.get("port", "")
         audited_host = item.get("audited_host") or item.get("target") or ""
@@ -281,16 +295,21 @@ def _build_mitre_and_mitigation_preview(
     tech_context_map: dict[str, dict[str, Any]] = {}
 
     for row in port_results:
-        for tech_id in _infer_port_mitre_ids(int(row["Puerto"]), str(row.get("CVEs / Riesgos", ""))):
+        parsed_p = _safe_port_int(row.get("Puerto"))
+        if parsed_p is None:
+            continue
+        for tech_id in _infer_port_mitre_ids(parsed_p, str(row.get("CVEs / Riesgos", ""))):
             if tech_id not in collected_techs:
                 collected_techs.append(tech_id)
                 tech_context_map[tech_id] = {
                     "target": target,
-                    "port": int(row["Puerto"]),
+                    "port": parsed_p,
                     "service": row.get("Servicio"),
                 }
 
     for h_item in hygiene_items:
+        if not isinstance(h_item, dict):
+            continue
         for tech_id in h_item.get("mitre_techniques") or []:
             norm = str(tech_id).strip().upper()
             if norm and norm not in collected_techs:
@@ -301,6 +320,8 @@ def _build_mitre_and_mitigation_preview(
                 }
 
     for asset in cbom_assets:
+        if not isinstance(asset, dict):
+            continue
         for tech_id in asset.get("mitre_techniques") or []:
             norm = str(tech_id).strip().upper()
             if norm and norm not in collected_techs:
@@ -452,18 +473,23 @@ def _build_pdf_bytes(
     pdf.add_page()
     pdf.set_margins(left=10, top=10, right=10)
 
+    def _pdf_safe(text: str) -> str:
+        return _normalize_report_line(text).encode("latin-1", "replace").decode("latin-1")
+
     pdf.set_font("Arial", "B", 16)
     pdf.cell(
         190,
         10,
-        f"ATOMUM Security Audit: {target}".encode("latin-1", "replace").decode("latin-1"),
+        _pdf_safe(f"ATOMUM Security Audit: {target}"),
         ln=True,
     )
     pdf.set_font("Arial", "", 10)
     pdf.cell(
         190,
         10,
-        f"Timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Elapsed: {elapsed:.2f}s",
+        _pdf_safe(
+            f"Timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Elapsed: {elapsed:.2f}s"
+        ),
         ln=True,
     )
     pdf.ln(5)
@@ -478,8 +504,7 @@ def _build_pdf_bytes(
             f"Port: {r['Puerto']} | Serv: {r['Servicio']} | OS: {r['SO Estimado']}{lat} | "
             f"Risk: [{clean_risk}]"
         )
-        safe_line = line.encode("latin-1", "replace").decode("latin-1")
-        pdf.cell(190, 6, safe_line, ln=True)
+        pdf.cell(190, 6, _pdf_safe(line), ln=True)
 
     if hygiene_rows:
         pdf.ln(5)
@@ -491,8 +516,7 @@ def _build_pdf_bytes(
                 f"Endpoint: {h_row.get('Endpoint')} ({h_row.get('Host Auditado')}) | "
                 f"HTTP: {h_row.get('HTTP')} | Gov: {h_row.get('Gobernanza / Redir')}"
             )
-            safe_line = line.encode("latin-1", "replace").decode("latin-1")
-            pdf.cell(190, 6, safe_line, ln=True)
+            pdf.cell(190, 6, _pdf_safe(line), ln=True)
 
     if cbom_rows:
         pdf.ln(5)
@@ -505,8 +529,7 @@ def _build_pdf_bytes(
                 f"Asset: {item.get('Activo')} | TLS: {item.get('Versión TLS')} | "
                 f"Key: {item.get('Clave Pública')} | PQC: [{pqc_clean}]"
             )
-            safe_line = line.encode("latin-1", "replace").decode("latin-1")
-            pdf.cell(190, 6, safe_line, ln=True)
+            pdf.cell(190, 6, _pdf_safe(line), ln=True)
 
     if ai_report:
         pdf.ln(5)
@@ -534,9 +557,8 @@ def _build_pdf_bytes(
                     pdf.ln(3)
                     continue
 
-            safe_text = raw_line.encode("latin-1", "replace").decode("latin-1")
             pdf.set_x(10)
-            pdf.multi_cell(190, 5, safe_text, new_x="LMARGIN", new_y="NEXT")
+            pdf.multi_cell(190, 5, _pdf_safe(raw_line), new_x="LMARGIN", new_y="NEXT")
 
     return bytes(pdf.output())
 
@@ -1063,11 +1085,19 @@ def render_port_scanner_tab() -> None:
                 _run_async_coro(scanner.scan_ports(resolved_or_error, ports_list))
 
                 if enable_osint_hygiene and open_ports_data:
-                    open_port_nums = [int(r["Puerto"]) for r in open_ports_data]
+                    open_port_nums = [
+                        p
+                        for p in (_safe_port_int(r.get("Puerto")) for r in open_ports_data)
+                        if p is not None
+                    ]
                     tls_port_nums = [
-                        int(a.get("port"))
-                        for a in scanner.last_tls_audits
-                        if a.get("port") is not None
+                        p
+                        for p in (
+                            _safe_port_int(a.get("port"))
+                            for a in scanner.last_tls_audits
+                            if isinstance(a, dict)
+                        )
+                        if p is not None
                     ]
                     cert_cn_vhost = _extract_tls_common_name(
                         scanner.last_tls_audits, raw_target
@@ -1104,7 +1134,7 @@ def render_port_scanner_tab() -> None:
 
         elapsed = (datetime.now() - start_time).total_seconds()
         st.session_state["scanner_last_results"] = sorted(
-            open_ports_data, key=lambda x: x["Puerto"]
+            open_ports_data, key=lambda x: _safe_port_int(x.get("Puerto")) or 0
         )
         st.session_state["scanner_last_cbom"] = cbom_serialized
         st.session_state["scanner_last_tls_audits"] = list(scanner.last_tls_audits)
@@ -1291,7 +1321,13 @@ def render_port_scanner_tab() -> None:
                         "target": last_target,
                         "elapsed_seconds": elapsed,
                         "scan_mitre_techniques": get_scan_mitre_techniques(
-                            [int(r["Puerto"]) for r in results]
+                            [
+                                p
+                                for p in (
+                                    _safe_port_int(r.get("Puerto")) for r in results
+                                )
+                                if p is not None
+                            ]
                         ),
                         "results": results,
                         "web_hygiene": hygiene_raw,
