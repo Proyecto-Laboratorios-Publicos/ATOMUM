@@ -95,17 +95,23 @@ WAF_SIGNATURES: dict[str, str] = {
     "awselb": "AWS ELB/WAF",
     "x-amz-cf": "AWS CloudFront",
     "bigip": "F5 BIG-IP",
-    "f5": "F5 BIG-IP",
+}
+
+_SHORT_TOKEN_PATTERNS: dict[str, tuple[re.Pattern[str], str]] = {
+    "f5": (re.compile(r"(?:^|[\s:/;(|])f5(?:$|[\s:/;)|-])", re.IGNORECASE), "F5 BIG-IP"),
 }
 
 
 def _detect_waf_signature(raw_headers_or_banner: str | None) -> str | None:
-    """Identifica presencia de WAF, CDN o balanceador perimetral en cabeceras HTTP."""
+    """Identifica presencia de WAF, CDN o balanceador perimetral en cabeceras HTTP o banner."""
     if not raw_headers_or_banner:
         return None
     lowered = raw_headers_or_banner.lower()
     for sig, label in WAF_SIGNATURES.items():
         if sig in lowered:
+            return label
+    for pattern, label in _SHORT_TOKEN_PATTERNS.values():
+        if pattern.search(raw_headers_or_banner):
             return label
     return None
 
@@ -141,7 +147,11 @@ def _guess_os_and_service(
 
     if banner_text:
         first_token = banner_text.split()[0]
-        if "/" in first_token and not first_token.startswith("HTTP/") and port in COMMON_SERVICE_MAP:
+        if (
+            "/" in first_token
+            and not first_token.upper().startswith("HTTP/")
+            and port in COMMON_SERVICE_MAP
+        ):
             service = f"{service} ({first_token})"
 
     return service, os_guess
@@ -230,6 +240,7 @@ class PortScanner:
         self.last_tls_audits: list[dict[str, Any]] = []
         self.last_port_metrics: dict[int, dict[str, Any]] = {}
         self.last_mitre_techniques: list[str] = []
+        self._seen_mitre: set[str] = set()
 
     @staticmethod
     def _init_cpe_repo(
@@ -246,11 +257,40 @@ class PortScanner:
                 pass
         return OfflineCPERepository()
 
+    def _is_halted(self) -> bool:
+        return bool(self.emergency_stop is not None and self.emergency_stop.halted)
+
+    def _record_mitre_techniques(self, techs: list[str]) -> None:
+        for tech in techs:
+            norm = str(tech or "").strip().upper()
+            if norm and norm not in self._seen_mitre:
+                self._seen_mitre.add(norm)
+                self.last_mitre_techniques.append(norm)
+
+    def _emit_open(self, result: BannerResult) -> None:
+        if self.on_open is None:
+            return
+        try:
+            self.on_open(result)
+        except Exception:
+            pass
+
+    def _emit_close(self, result: PortResult) -> None:
+        if self.on_close is None:
+            return
+        try:
+            self.on_close(result)
+        except Exception:
+            pass
+
     def _check_governance(self, host: str, port: int | None = None) -> None:
-        if self.emergency_stop is not None and self.emergency_stop.halted:
-            raise EmergencyHaltViolation(
-                self.emergency_stop.halt_reason or "Escaneo abortado por EmergencyStop activo"
+        if self._is_halted():
+            reason = (
+                self.emergency_stop.halt_reason
+                if self.emergency_stop is not None
+                else None
             )
+            raise EmergencyHaltViolation(reason or "Escaneo abortado por EmergencyStop activo")
         if self.governance is not None:
             decision = self.governance.authorize_action(
                 actor="PortScanner",
@@ -383,9 +423,7 @@ class PortScanner:
                 self.last_cbom_assets.append(cbom_asset)
 
             mitre_techs: list[str] = list(enriched.get("mitre_techniques") or default_mitre)
-            for tech in mitre_techs:
-                if tech not in self.last_mitre_techniques:
-                    self.last_mitre_techniques.append(tech)
+            self._record_mitre_techniques(mitre_techs)
 
             risk_score = float(enriched.get("risk_score") or 0.0)
 
@@ -415,16 +453,14 @@ class PortScanner:
 
             return (parts and " | ".join(parts)) or base_vulns, mitre_techs, risk_score
         except Exception:
-            for tech in default_mitre:
-                if tech not in self.last_mitre_techniques:
-                    self.last_mitre_techniques.append(tech)
+            self._record_mitre_techniques(default_mitre)
             return base_vulns, default_mitre, 0.0
 
     async def _probe_port(self, host: str, port: int) -> None:
-        if self.emergency_stop is not None and self.emergency_stop.halted:
+        if self._is_halted():
             return
         async with self.semaphore:
-            if self.emergency_stop is not None and self.emergency_stop.halted:
+            if self._is_halted():
                 return
             writer: asyncio.StreamWriter | None = None
             start_ts = time.perf_counter()
@@ -439,7 +475,7 @@ class PortScanner:
                     host=host, port=port, reader=reader, writer=writer
                 )
 
-                should_probe_tls = (port in TLS_PORTS) or (not has_l7)
+                should_probe_tls = (port in TLS_PORTS) or (not has_l7 and port not in COMMON_SERVICE_MAP)
                 observed_crypto = await self._probe_tls_metadata(
                     host=host,
                     port=port,
@@ -480,21 +516,19 @@ class PortScanner:
                     "risk_score": risk_score,
                 }
 
-                if self.on_open is not None:
-                    result: BannerResult = (
-                        host,
-                        port,
-                        True,
-                        banner,
-                        service,
-                        os_guess,
-                        vulns,
-                    )
-                    self.on_open(result)
+                result: BannerResult = (
+                    host,
+                    port,
+                    True,
+                    banner,
+                    service,
+                    os_guess,
+                    vulns,
+                )
+                self._emit_open(result)
             except Exception:
-                if self.on_close is not None:
-                    closed_result: PortResult = (host, port, False, None)
-                    self.on_close(closed_result)
+                closed_result: PortResult = (host, port, False, None)
+                self._emit_close(closed_result)
             finally:
                 if writer is not None:
                     writer.close()
@@ -519,5 +553,9 @@ class PortScanner:
         self.last_tls_audits = []
         self.last_port_metrics = {}
         self.last_mitre_techniques = []
+        self._seen_mitre.clear()
+
         tasks = [asyncio.create_task(self._probe_port(host=host, port=p)) for p in valid_ports]
         await asyncio.gather(*tasks, return_exceptions=True)
+
+        self.last_tls_audits.sort(key=lambda item: int(item.get("port") or 0))
