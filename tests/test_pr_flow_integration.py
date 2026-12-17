@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
+import pytest
+
 from autonomous_loop.pr_guard import ProtectedPullRequestWorkflow
-from core.governance import ActionImpact, GovernanceController, ScopePolicy
+from core.governance import GovernanceController, ScopePolicy
 
 
 class _RecordingPRClient:
@@ -36,13 +38,27 @@ def _build_controller() -> GovernanceController:
     return GovernanceController(policy)
 
 
+@pytest.fixture
+def gov_controller() -> GovernanceController:
+    """Provee un GovernanceController aislado para pruebas end-to-end del flujo de PR."""
+    return _build_controller()
+
+
+@pytest.fixture
+def recording_pr_client() -> _RecordingPRClient:
+    """Provee un cliente falso que registra los Pull Requests creados."""
+    return _RecordingPRClient()
+
+
 class TestPRWorkflowEndToEnd:
-    def test_reviewer_rejection_blocks_pr_creation(self):
-        gov = _build_controller()
-        client = _RecordingPRClient()
+    def test_reviewer_rejection_blocks_pr_creation(
+        self,
+        gov_controller: GovernanceController,
+        recording_pr_client: _RecordingPRClient,
+    ) -> None:
         workflow = ProtectedPullRequestWorkflow(
-            governance=gov,
-            pr_client=client,
+            governance=gov_controller,
+            pr_client=recording_pr_client,
             approval_callback=lambda _decision: False,
         )
 
@@ -58,16 +74,18 @@ class TestPRWorkflowEndToEnd:
 
         assert res.created is False
         assert res.status == "pending_human_approval"
-        assert len(client.created_prs) == 0
+        assert len(recording_pr_client.created_prs) == 0
 
-    def test_emergency_stop_halts_pr_creation_immediately(self):
-        gov = _build_controller()
-        client = _RecordingPRClient()
-        gov.emergency_stop.trip("Bucle autónomo detenido por umbral de prueba")
+    def test_emergency_stop_halts_pr_creation_immediately(
+        self,
+        gov_controller: GovernanceController,
+        recording_pr_client: _RecordingPRClient,
+    ) -> None:
+        gov_controller.emergency_stop.trip("Bucle autónomo detenido por umbral de prueba")
 
         workflow = ProtectedPullRequestWorkflow(
-            governance=gov,
-            pr_client=client,
+            governance=gov_controller,
+            pr_client=recording_pr_client,
             approval_callback=lambda _decision: True,
         )
 
@@ -84,14 +102,16 @@ class TestPRWorkflowEndToEnd:
         assert res.created is False
         assert res.status == "blocked_emergency_stop"
         assert res.decision.code == "EMERGENCY_STOP_ACTIVE"
-        assert len(client.created_prs) == 0
+        assert len(recording_pr_client.created_prs) == 0
 
-    def test_approved_pr_generates_audit_record_and_pr_metadata(self):
-        gov = _build_controller()
-        client = _RecordingPRClient()
+    def test_approved_pr_generates_audit_record_and_pr_metadata(
+        self,
+        gov_controller: GovernanceController,
+        recording_pr_client: _RecordingPRClient,
+    ) -> None:
         workflow = ProtectedPullRequestWorkflow(
-            governance=gov,
-            pr_client=client,
+            governance=gov_controller,
+            pr_client=recording_pr_client,
             approval_callback=lambda _decision: True,
         )
 
@@ -110,8 +130,8 @@ class TestPRWorkflowEndToEnd:
         assert res.status == "created_with_approval"
         assert res.pr_info is not None
         assert res.pr_info["number"] == 101
-        assert len(client.created_prs) == 1
+        assert len(recording_pr_client.created_prs) == 1
         assert any(
             getattr(ev, "event_type", None) == "pr_created"
-            for ev in gov.audit_log
+            for ev in gov_controller.audit_log
         )
