@@ -10,10 +10,10 @@ Expone:
 from __future__ import annotations
 
 try:
-    from .mappings import MitreMapping
-    from .securityanalyzer import SecurityAnalyzer
     from .tactics import MitreTactic
     from .techniques import MitreTechnique
+    from .mappings import MitreMapping
+    from .securityanalyzer import SecurityAnalyzer
 except ImportError as exc:
     raise ImportError(
         f"Error al inicializar el paquete de correlación MITRE (security.mitre): {exc}"
