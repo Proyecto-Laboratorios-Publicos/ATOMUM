@@ -3,7 +3,8 @@ memory/context_manager.py
 -------------------------
 Administrador de contexto y telemetría de eventos v5.1 para ATOMUM.
 Soporta ejecución dual (síncrona para autonomous_loop/CLI y asíncrona para Streamlit/Async),
-Upstash Redis REST, PostgreSQL cloud con SSL/reintentos y buffer local de respaldo.
+Upstash Redis REST, PostgreSQL cloud con SSL/reintentos, eliminación selectiva de eventos
+y buffer local de respaldo.
 """
 
 from __future__ import annotations
@@ -11,11 +12,12 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 import os
 import time
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Deque, Dict, Iterable, List, Optional, Set
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
@@ -27,7 +29,11 @@ except Exception:
 
 from config.settings import settings
 
+__all__ = ["ContextManager", "DEFAULT_MAX_EVENT_DETAILS_CHARS"]
+
 logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_EVENT_DETAILS_CHARS = 320
 
 
 def _resolve_secret(raw_val: Any) -> str:
@@ -62,13 +68,26 @@ def _normalize_postgres_url(raw_url: Optional[str]) -> Optional[str]:
     return cleaned
 
 
+def _sanitize_details(details: Any, max_chars: int = DEFAULT_MAX_EVENT_DETAILS_CHARS) -> str:
+    cleaned = " ".join(str(details or "").replace("\x00", "").split())
+    limit = max(32, int(max_chars))
+    if len(cleaned) <= limit:
+        return cleaned
+    return f"{cleaned[: limit - 1].rstrip()}…"
+
+
+def _build_event_fingerprint(timestamp_iso: str, event_type: str, details: str) -> str:
+    payload = f"{timestamp_iso}|{event_type}|{details}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
 class ContextManager:
     """Gestor de historial de eventos operacionales (Redis + PostgreSQL + fallback local)."""
 
     REDIS_KEY = "atomum:system_events:recent"
     MAX_CACHED_EVENTS = 100
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_details_chars: int = DEFAULT_MAX_EVENT_DETAILS_CHARS) -> None:
         raw_redis_url = (
             _resolve_secret(getattr(settings, "UPSTASH_REDIS_REST_URL", None))
             or os.getenv("UPSTASH_REDIS_REST_URL", "")
@@ -85,13 +104,39 @@ class ContextManager:
             or os.getenv("DATABASE_URL", "")
         )
         self.db_url: Optional[str] = _normalize_postgres_url(raw_db_url)
+        self.max_details_chars = max(32, int(max_details_chars))
         self._db_available: bool = False
         self._db_initialized: bool = False
         self._last_db_attempt: float = 0.0
         self._local_events: Deque[Dict[str, Any]] = deque(maxlen=self.MAX_CACHED_EVENTS)
+        self._sync_http_client: Optional[httpx.Client] = None
+        self._async_http_client: Optional[httpx.AsyncClient] = None
 
         if self.db_url and psycopg2 is not None:
             self._ensure_db_ready(force=True)
+
+    def _get_sync_client(self) -> httpx.Client:
+        if self._sync_http_client is None or self._sync_http_client.is_closed:
+            self._sync_http_client = httpx.Client(timeout=8.0)
+        return self._sync_http_client
+
+    def _get_async_client(self) -> httpx.AsyncClient:
+        if self._async_http_client is None or self._async_http_client.is_closed:
+            self._async_http_client = httpx.AsyncClient(timeout=8.0)
+        return self._async_http_client
+
+    def close(self) -> None:
+        """Cierra de forma segura el cliente HTTP síncrono si está abierto."""
+        if self._sync_http_client is not None and not self._sync_http_client.is_closed:
+            self._sync_http_client.close()
+        self._sync_http_client = None
+
+    async def aclose(self) -> None:
+        """Cierra de forma segura los clientes HTTP asíncrono y síncrono."""
+        if self._async_http_client is not None and not self._async_http_client.is_closed:
+            await self._async_http_client.aclose()
+        self._async_http_client = None
+        self.close()
 
     def _get_db_connection(self) -> Any:
         if not self.db_url or psycopg2 is None:
@@ -167,11 +212,11 @@ class ContextManager:
         payload = [command] + list(args)
 
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                response = await client.post(self.redis_url, headers=headers, json=payload)
-                response.raise_for_status()
-                data = response.json()
-                return data.get("result") if isinstance(data, dict) else data
+            client = self._get_async_client()
+            response = await client.post(self.redis_url, headers=headers, json=payload)
+            response.raise_for_status()
+            data = response.json()
+            return data.get("result") if isinstance(data, dict) else data
         except Exception as e:
             logger.warning("Error en llamada a Redis REST API (%s): %s", command, e)
             return None
@@ -188,18 +233,20 @@ class ContextManager:
         payload = [command] + list(args)
 
         try:
-            with httpx.Client(timeout=8.0) as client:
-                response = client.post(self.redis_url, headers=headers, json=payload)
-                response.raise_for_status()
-                data = response.json()
-                return data.get("result") if isinstance(data, dict) else data
+            client = self._get_sync_client()
+            response = client.post(self.redis_url, headers=headers, json=payload)
+            response.raise_for_status()
+            data = response.json()
+            return data.get("result") if isinstance(data, dict) else data
         except Exception as e:
             logger.warning("Error en llamada síncrona a Redis REST API (%s): %s", command, e)
             return None
 
-    def _insert_event_pg(self, timestamp: datetime, event_type: str, details: str) -> bool:
+    def _insert_event_pg(
+        self, timestamp: datetime, event_type: str, details: str
+    ) -> Optional[int]:
         if not self._ensure_db_ready():
-            return False
+            return None
         conn = None
         cur = None
         try:
@@ -208,32 +255,66 @@ class ContextManager:
             cur.execute(
                 """
                 INSERT INTO system_events (timestamp, event_type, details)
-                VALUES (%s, %s, %s);
+                VALUES (%s, %s, %s)
+                RETURNING id;
                 """,
                 (timestamp, event_type, details),
             )
+            row = cur.fetchone()
             conn.commit()
-            return True
+            return int(row[0]) if row and row[0] is not None else None
         except Exception as e:
             if conn:
                 conn.rollback()
             self._db_available = False
             logger.warning("No se pudo insertar evento en PostgreSQL: %s", e)
-            return False
+            return None
         finally:
             if cur:
                 cur.close()
             if conn:
                 conn.close()
 
+    def _build_entry(
+        self,
+        timestamp: datetime,
+        event_type: str,
+        details: str,
+        db_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        ts_iso = timestamp.isoformat()
+        clean_type = str(event_type or "EVENT").strip().upper()
+        clean_details = _sanitize_details(details, max_chars=self.max_details_chars)
+        fp = _build_event_fingerprint(ts_iso, clean_type, clean_details)
+        event_id: Any = db_id if db_id is not None else f"local:{fp}"
+        return {
+            "id": event_id,
+            "db_id": db_id,
+            "fingerprint": fp,
+            "timestamp": ts_iso,
+            "type": clean_type,
+            "details": clean_details,
+        }
+
+    def _sync_redis_from_events(self, chronological_events: List[Dict[str, Any]]) -> None:
+        """Reemplaza la caché reciente de Redis con la lista ya filtrada en orden cronológico."""
+        if not (self.redis_url and self.redis_token):
+            return
+        trimmed = chronological_events[-self.MAX_CACHED_EVENTS :]
+        self._redis_call_sync("DEL", self.REDIS_KEY)
+        for ev in trimmed:
+            serialized = json.dumps(ev, ensure_ascii=False)
+            self._redis_call_sync("LPUSH", self.REDIS_KEY, serialized)
+        if trimmed:
+            self._redis_call_sync("LTRIM", self.REDIS_KEY, 0, self.MAX_CACHED_EVENTS - 1)
+
     def log_event(self, event_type: str, details: str) -> bool:
         """Registra un evento de forma síncrona (compatible con autonomous_loop.py y CLI)."""
         timestamp = datetime.now(timezone.utc)
-        event_entry = {
-            "timestamp": timestamp.isoformat(),
-            "type": event_type,
-            "details": details,
-        }
+        clean_type = str(event_type or "EVENT").strip().upper()
+        clean_details = _sanitize_details(details, max_chars=self.max_details_chars)
+        db_id = self._insert_event_pg(timestamp, clean_type, clean_details)
+        event_entry = self._build_entry(timestamp, clean_type, clean_details, db_id=db_id)
         self._local_events.append(event_entry)
 
         # 1. Caché rápida en Upstash Redis
@@ -242,18 +323,17 @@ class ContextManager:
         if redis_ok:
             self._redis_call_sync("LTRIM", self.REDIS_KEY, 0, self.MAX_CACHED_EVENTS - 1)
 
-        # 2. Persistencia durable en PostgreSQL
-        pg_ok = self._insert_event_pg(timestamp, event_type, details)
-        return redis_ok or pg_ok or True
+        return redis_ok or (db_id is not None) or True
 
     async def alog_event(self, event_type: str, details: str) -> bool:
         """Registra un evento de forma asíncrona (para pipelines async en Streamlit/FastAPI)."""
         timestamp = datetime.now(timezone.utc)
-        event_entry = {
-            "timestamp": timestamp.isoformat(),
-            "type": event_type,
-            "details": details,
-        }
+        clean_type = str(event_type or "EVENT").strip().upper()
+        clean_details = _sanitize_details(details, max_chars=self.max_details_chars)
+        db_id = await asyncio.to_thread(
+            self._insert_event_pg, timestamp, clean_type, clean_details
+        )
+        event_entry = self._build_entry(timestamp, clean_type, clean_details, db_id=db_id)
         self._local_events.append(event_entry)
 
         serialized = json.dumps(event_entry, ensure_ascii=False)
@@ -262,8 +342,7 @@ class ContextManager:
         if redis_ok:
             await self._redis_call("LTRIM", self.REDIS_KEY, 0, self.MAX_CACHED_EVENTS - 1)
 
-        pg_ok = await asyncio.to_thread(self._insert_event_pg, timestamp, event_type, details)
-        return redis_ok or pg_ok or True
+        return redis_ok or (db_id is not None) or True
 
     def get_recent_events(self, limit: int = 20) -> List[Dict[str, Any]]:
         """Devuelve los últimos N eventos en orden cronológico (PostgreSQL -> Redis -> Local)."""
@@ -277,7 +356,7 @@ class ContextManager:
                 try:
                     cur.execute(
                         """
-                        SELECT timestamp, event_type, details
+                        SELECT id, timestamp, event_type, details
                         FROM system_events
                         ORDER BY id DESC
                         LIMIT %s;
@@ -286,11 +365,12 @@ class ContextManager:
                     )
                     rows = cur.fetchall()
                     events = [
-                        {
-                            "timestamp": row[0].isoformat() if row[0] else None,
-                            "type": row[1],
-                            "details": row[2],
-                        }
+                        self._build_entry(
+                            row[1] if isinstance(row[1], datetime) else datetime.now(timezone.utc),
+                            row[2],
+                            row[3],
+                            db_id=int(row[0]) if row[0] is not None else None,
+                        )
                         for row in rows
                     ]
                     return events[::-1]
@@ -307,7 +387,27 @@ class ContextManager:
             parsed_events: List[Dict[str, Any]] = []
             for item in raw_list:
                 try:
-                    parsed_events.append(json.loads(item) if isinstance(item, str) else item)
+                    obj = json.loads(item) if isinstance(item, str) else item
+                    if isinstance(obj, dict):
+                        ts_raw = obj.get("timestamp")
+                        try:
+                            ts_dt = (
+                                datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+                                if ts_raw
+                                else datetime.now(timezone.utc)
+                            )
+                        except ValueError:
+                            ts_dt = datetime.now(timezone.utc)
+                        raw_db_id = obj.get("db_id")
+                        parsed_db_id = int(raw_db_id) if isinstance(raw_db_id, int) else None
+                        parsed_events.append(
+                            self._build_entry(
+                                ts_dt,
+                                obj.get("type", "EVENT"),
+                                obj.get("details", ""),
+                                db_id=parsed_db_id,
+                            )
+                        )
                 except Exception:
                     continue
             if parsed_events:
@@ -315,3 +415,79 @@ class ContextManager:
 
         # 3. Tercera fuente: Buffer local
         return list(self._local_events)[-safe_limit:]
+
+    def delete_selected_events(
+        self,
+        *,
+        event_ids: Optional[Iterable[Any]] = None,
+        fingerprints: Optional[Iterable[str]] = None,
+    ) -> Dict[str, Any]:
+        """Elimina selectivamente eventos elegidos por ID o fingerprint en PG, Redis y buffer local."""
+        target_db_ids: Set[int] = set()
+        target_fps: Set[str] = {str(fp).strip() for fp in (fingerprints or ()) if str(fp).strip()}
+
+        for raw_id in event_ids or ():
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+                target_db_ids.add(raw_id)
+            else:
+                s = str(raw_id).strip()
+                if s.isdigit():
+                    target_db_ids.add(int(s))
+                elif s.startswith("local:"):
+                    target_fps.add(s.removeprefix("local:").strip())
+                elif s:
+                    target_fps.add(s)
+
+        if not target_db_ids and not target_fps:
+            return {"deleted_db": 0, "deleted_total_estimate": 0, "remaining_local": len(self._local_events)}
+
+        deleted_db = 0
+        if target_db_ids and self._ensure_db_ready():
+            conn = None
+            cur = None
+            try:
+                conn = self._get_db_connection()
+                cur = conn.cursor()
+                cur.execute(
+                    "DELETE FROM system_events WHERE id = ANY(%s);",
+                    (list(target_db_ids),),
+                )
+                deleted_db = int(cur.rowcount or 0)
+                conn.commit()
+            except Exception as exc:
+                if conn:
+                    conn.rollback()
+                self._db_available = False
+                logger.warning("No se pudieron eliminar eventos seleccionados en PostgreSQL: %s", exc)
+            finally:
+                if cur:
+                    cur.close()
+                if conn:
+                    conn.close()
+
+        def _should_remove(ev: Dict[str, Any]) -> bool:
+            ev_db_id = ev.get("db_id")
+            if isinstance(ev_db_id, int) and ev_db_id in target_db_ids:
+                return True
+            ev_fp = str(ev.get("fingerprint") or "").strip()
+            if ev_fp and ev_fp in target_fps:
+                return True
+            ev_id = str(ev.get("id") or "").strip()
+            if ev_id and ev_id in target_fps:
+                return True
+            return False
+
+        kept_local = [ev for ev in self._local_events if not _should_remove(ev)]
+        removed_local = len(self._local_events) - len(kept_local)
+        self._local_events = deque(kept_local, maxlen=self.MAX_CACHED_EVENTS)
+
+        # Sincronizar lista en Redis con los eventos vigentes
+        current_after_pg = self.get_recent_events(limit=self.MAX_CACHED_EVENTS)
+        remaining_after_filter = [ev for ev in current_after_pg if not _should_remove(ev)]
+        self._sync_redis_from_events(remaining_after_filter)
+
+        return {
+            "deleted_db": deleted_db,
+            "removed_local": removed_local,
+            "remaining_events": len(remaining_after_filter),
+        }
