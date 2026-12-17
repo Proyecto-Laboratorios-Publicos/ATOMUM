@@ -10,8 +10,8 @@ from typing import Any
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, ed448, rsa
 
-from security.mitre import MitreTechnique
 from security.mitigation import CRYPTO_FINDING_MITRE_MAP
+from security.mitre import MitreTechnique
 
 __all__ = [
     "DEPRECATED_PROTOCOLS",
@@ -29,8 +29,8 @@ DEPRECATED_PROTOCOLS: set[str] = {"SSLv2", "SSLv3", "TLSv1", "TLSv1.1"}
 WEAK_CIPHER_TOKENS: tuple[str, ...] = (
     "NULL",
     "EXPORT",
-    "DES",
     "3DES",
+    "DES",
     "RC4",
     "RC2",
     "MD5",
@@ -43,7 +43,7 @@ WEAK_CIPHER_TOKENS: tuple[str, ...] = (
 # Algoritmos de firma débiles en certificados X.509
 WEAK_SIGNATURE_HASHES: set[str] = {"MD2", "MD5", "SHA1", "SHA-1"}
 
-# Grupos híbridos Post-Cuánticos reconocidos por OpenSSL 3.2+ / 3.5+ y navegadores
+# Grupos híbridos Post-Cuánticos reconocidos por OpenSSL 3.2+ / 3.5+ y navegadores PQC
 PQC_HYBRID_GROUPS: tuple[str, ...] = (
     "X25519MLKEM768",
     "SecP256r1MLKEM768",
@@ -101,32 +101,44 @@ class TLSAuditor:
         self.timeout = max(0.5, float(timeout))
 
     @staticmethod
+    def _add_mitre(result: TLSAuditResult, tech_id: str | None) -> None:
+        if not tech_id:
+            return
+        norm = str(tech_id).strip().upper()
+        if norm and norm not in result.mitre_techniques:
+            result.mitre_techniques.append(norm)
+
+    @classmethod
     def _add_finding(
+        cls,
         result: TLSAuditResult,
         severity: str,
         code: str,
         detail: str,
     ) -> None:
         normalized_code = code.strip().upper()
-        result.findings.append(
-            {
-                "severity": severity.strip().upper(),
-                "code": normalized_code,
-                "detail": detail,
-            }
-        )
-        mapped_tech = CRYPTO_FINDING_MITRE_MAP.get(normalized_code)
-        if mapped_tech and mapped_tech not in result.mitre_techniques:
-            result.mitre_techniques.append(mapped_tech)
+        normalized_sev = severity.strip().upper()
+        finding_entry = {
+            "severity": normalized_sev,
+            "code": normalized_code,
+            "detail": detail,
+        }
+        if finding_entry not in result.findings:
+            result.findings.append(finding_entry)
 
-    async def audit_endpoint(self, host: str, port: int) -> TLSAuditResult:
-        if isinstance(port, bool) or not (1 <= int(port) <= 65535):
-            return TLSAuditResult(host=host, port=port)
+        mapped_tech = CRYPTO_FINDING_MITRE_MAP.get(normalized_code)
+        cls._add_mitre(result, mapped_tech)
+
+    def audit_endpoint_sync(self, host: str, port: int) -> TLSAuditResult:
+        """Ejecuta la auditoría TLS y PQC de forma síncrona."""
+        clean_host = (host or "").strip()
+        if not clean_host or isinstance(port, bool) or not (1 <= int(port) <= 65535):
+            return TLSAuditResult(host=clean_host or host, port=port)
 
         clean_port = int(port)
-        result = TLSAuditResult(host=host, port=clean_port)
+        result = TLSAuditResult(host=clean_host, port=clean_port)
 
-        primary = await asyncio.to_thread(self._inspect_primary_handshake, host, clean_port)
+        primary = self._inspect_primary_handshake(clean_host, clean_port)
         if not primary:
             return result
 
@@ -141,9 +153,8 @@ class TLSAuditor:
 
         self._evaluate_ciphers_and_protocol(result)
 
-        legacy_task = asyncio.to_thread(self._probe_legacy_tls, host, clean_port)
-        pqc_task = asyncio.to_thread(self._probe_pqc_groups, host, clean_port)
-        legacy_versions, pqc_group = await asyncio.gather(legacy_task, pqc_task)
+        legacy_versions = self._probe_legacy_tls(clean_host, clean_port)
+        pqc_group = self._probe_pqc_groups(clean_host, clean_port)
 
         for ver in legacy_versions:
             self._add_finding(
@@ -182,10 +193,13 @@ class TLSAuditor:
                     "Vulnerable a recolección de tráfico 'Harvest Now, Decrypt Later'."
                 ),
             )
-            if MitreTechnique.NETWORK_SNIFFING.id not in result.mitre_techniques:
-                result.mitre_techniques.append(MitreTechnique.NETWORK_SNIFFING.id)
+            self._add_mitre(result, MitreTechnique.NETWORK_SNIFFING.id)
 
         return result
+
+    async def audit_endpoint(self, host: str, port: int) -> TLSAuditResult:
+        """Ejecuta la auditoría TLS y PQC de forma asíncrona sin bloquear el event loop."""
+        return await asyncio.to_thread(self.audit_endpoint_sync, host, port)
 
     def _inspect_primary_handshake(self, host: str, port: int) -> dict[str, Any] | None:
         ctx = ssl.create_default_context()
@@ -194,6 +208,7 @@ class TLSAuditor:
 
         try:
             with socket.create_connection((host, port), timeout=self.timeout) as sock:
+                sock.settimeout(self.timeout)
                 with ctx.wrap_socket(sock, server_hostname=host) as ssock:
                     cipher_info = ssock.cipher()
                     cipher_name = cipher_info[0] if cipher_info else None
@@ -210,11 +225,15 @@ class TLSAuditor:
                         "cert_der": cert_der,
                         "group": negotiated_group,
                     }
-        except (ssl.SSLError, socket.timeout, OSError):
+        except (ssl.SSLError, socket.timeout, TimeoutError, OSError):
             return None
 
     def _analyze_certificate(self, cert_der: bytes, result: TLSAuditResult) -> None:
-        cert = x509.load_der_x509_certificate(cert_der)
+        try:
+            cert = x509.load_der_x509_certificate(cert_der)
+        except Exception:
+            return
+
         result.cert_subject = cert.subject.rfc4514_string()
         result.cert_issuer = cert.issuer.rfc4514_string()
 
@@ -238,6 +257,17 @@ class TLSAuditor:
                 )
 
         now = datetime.datetime.now(datetime.timezone.utc)
+        if now < cert.not_valid_before_utc:
+            self._add_finding(
+                result,
+                severity="HIGH",
+                code="CERT_NOT_YET_VALID",
+                detail=(
+                    f"Certificado aún no válido (not_valid_before: "
+                    f"{cert.not_valid_before_utc.isoformat()})."
+                ),
+            )
+
         delta = cert.not_valid_after_utc - now
         result.cert_days_remaining = delta.days
 
@@ -328,9 +358,10 @@ class TLSAuditor:
                 ctx.set_ciphers("ALL:@SECLEVEL=0")
 
                 with socket.create_connection((host, port), timeout=self.timeout) as sock:
+                    sock.settimeout(self.timeout)
                     with ctx.wrap_socket(sock, server_hostname=host):
                         accepted.append(label)
-            except (ssl.SSLError, ValueError, OSError):
+            except (ssl.SSLError, ValueError, TimeoutError, OSError):
                 continue
         return accepted
 
@@ -348,12 +379,13 @@ class TLSAuditor:
                 ctx.set_ecdh_curve(group)
 
                 with socket.create_connection((host, port), timeout=self.timeout) as sock:
+                    sock.settimeout(self.timeout)
                     with ctx.wrap_socket(sock, server_hostname=host) as ssock:
-                        if hasattr(ssock, "group"):
-                            negotiated = ssock.group()
-                            if negotiated and negotiated != group:
-                                continue
-                        return group
-            except (ssl.SSLError, ValueError, OSError):
+                        if not hasattr(ssock, "group"):
+                            continue
+                        negotiated = ssock.group()
+                        if negotiated and negotiated.lower() == group.lower():
+                            return group
+            except (ssl.SSLError, ValueError, TimeoutError, OSError):
                 continue
         return None
