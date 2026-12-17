@@ -8,86 +8,173 @@ Orquesta el flujo completo:
 3️⃣ Exporta a Word con utils.exporter
 """
 
-import subprocess
-import sys
-import pathlib
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
 import json
 import logging
-from datetime import datetime
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any, List, Optional
 
-# Añadir al PYTHONPATH el directorio raíz (para imports relativos)
-repo_root = pathlib.Path(__file__).resolve().parents[1]
-sys.path.append(str(repo_root))
+# Asegurar que el directorio raíz del repositorio tenga prioridad en sys.path
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from core.engine import process_security_report
 from utils.exporter import export_security_report_to_word
+
+__all__ = ["run_analyzer", "main", "REPO_ROOT"]
 
 # ----------------------------------------------------------------------
 # Configuración de logging
 # ----------------------------------------------------------------------
 log = logging.getLogger("security_runner")
 log.setLevel(logging.INFO)
-handler = logging.StreamHandler()
-formatter = logging.Formatter(
-    "%(asctime)s | %(levelname)-8s | %(message)s", "%Y-%m-%d %H:%M:%S"
-)
-handler.setFormatter(formatter)
-log.addHandler(handler)
+if not log.handlers:
+    handler = logging.StreamHandler()
+    formatter = logging.Formatter(
+        "%(asctime)s | %(levelname)-8s | %(message)s", "%Y-%m-%d %H:%M:%S"
+    )
+    handler.setFormatter(formatter)
+    log.addHandler(handler)
 
-# ----------------------------------------------------------------------
-# Constantes
-# ----------------------------------------------------------------------
-REPORT_JSON = repo_root / "security_report.json"
-REPORT_DOCX = repo_root / "reports" / f"security_report_{datetime.now():%Y%m%d_%H%M%S}.docx"
-ANALYZER_CMD = [
-    sys.executable,                     # usa el mismo intérprete que ejecuta este script
-    "-m", "core.security_analyzer",
-    "--path", ".",
-    "--format", "json",
-    "--output", str(REPORT_JSON),
-]
 
-# ----------------------------------------------------------------------
-def run_analyzer() -> pathlib.Path:
+def build_analyzer_cmd(
+    target_path: str = ".",
+    output_json: Path = REPO_ROOT / "security_report.json",
+) -> List[str]:
+    """Construye el comando para invocar core.security_analyzer con el intérprete actual."""
+    return [
+        sys.executable,
+        "-m",
+        "core.security_analyzer",
+        "--path",
+        target_path,
+        "--format",
+        "json",
+        "--output",
+        str(output_json),
+    ]
+
+
+def run_analyzer(
+    target_path: str = ".",
+    output_json: Path = REPO_ROOT / "security_report.json",
+    timeout_sec: float = 300.0,
+) -> Path:
     """Ejecuta el módulo core.security_analyzer y devuelve la ruta del JSON."""
-    log.info("Iniciando escaneo de seguridad con core.security_analyzer …")
+    cmd = build_analyzer_cmd(target_path=target_path, output_json=output_json)
+    log.info("Iniciando escaneo de seguridad con core.security_analyzer sobre '%s'…", target_path)
     try:
-        subprocess.run(ANALYZER_CMD, check=True, cwd=repo_root)
+        subprocess.run(
+            cmd,
+            check=True,
+            cwd=str(REPO_ROOT),
+            timeout=max(1.0, float(timeout_sec)),
+        )
+    except subprocess.TimeoutExpired as exc:
+        log.error("Timeout (%ss) excedido ejecutando security_analyzer: %s", timeout_sec, exc)
+        raise SystemExit(1) from exc
     except subprocess.CalledProcessError as exc:
-        log.error(f"Fallo al ejecutar security_analyzer: {exc}")
-        sys.exit(1)
+        log.error("Fallo al ejecutar security_analyzer (código %s): %s", exc.returncode, exc)
+        raise SystemExit(1) from exc
+    except OSError as exc:
+        log.error("Error de sistema al lanzar security_analyzer: %s", exc)
+        raise SystemExit(1) from exc
 
-    if not REPORT_JSON.is_file():
-        log.error(f"El archivo de salida esperado no se encontró: {REPORT_JSON}")
-        sys.exit(1)
+    if not output_json.is_file():
+        log.error("El archivo de salida esperado no se encontró: %s", output_json)
+        raise SystemExit(1)
 
-    log.info(f"Escaneo completado → {REPORT_JSON}")
-    return REPORT_JSON
+    log.info("Escaneo completado → %s", output_json)
+    return output_json
 
 
-# ----------------------------------------------------------------------
-def main() -> None:
+def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Orquesta el análisis de seguridad, procesamiento y exportación a Word."
+    )
+    parser.add_argument(
+        "--path",
+        default=".",
+        help="Ruta objetivo a analizar por core.security_analyzer (por defecto: '.').",
+    )
+    parser.add_argument(
+        "--json-output",
+        type=Path,
+        default=REPO_ROOT / "security_report.json",
+        help="Ruta del archivo JSON intermedio de salida.",
+    )
+    parser.add_argument(
+        "--docx-output",
+        type=Path,
+        default=None,
+        help="Ruta destino del informe .docx (por defecto: reports/security_report_<timestamp>.docx).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help="Tiempo máximo en segundos para el escáner (por defecto: 300).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    args = _parse_args(argv)
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    report_docx: Path = (
+        args.docx_output
+        if args.docx_output is not None
+        else REPO_ROOT / "reports" / f"security_report_{timestamp}.docx"
+    )
+
     # 1️⃣ Ejecutar el escáner
-    json_path = run_analyzer()
+    json_path = run_analyzer(
+        target_path=args.path,
+        output_json=args.json_output,
+        timeout_sec=args.timeout,
+    )
 
     # 2️⃣ Cargar y procesar resultados
-    with json_path.open("r", encoding="utf-8") as f:
-        report_data = json.load(f)
+    try:
+        with json_path.open("r", encoding="utf-8") as f:
+            report_data: Any = json.load(f)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        log.error("No se pudo leer o parsear el JSON de seguridad '%s': %s", json_path, exc)
+        raise SystemExit(1) from exc
+
+    if not isinstance(report_data, dict):
+        log.error("El JSON de seguridad en '%s' no contiene un objeto raíz válido.", json_path)
+        raise SystemExit(1)
 
     # 2️⃣→3️⃣ Procesar con el motor cognitivo y obtener una lista de alertas
-    alerts = process_security_report(report_data)
+    raw_alerts = process_security_report(report_data)
+    alerts: List[dict[str, Any]] = (
+        [item for item in raw_alerts if isinstance(item, dict)]
+        if isinstance(raw_alerts, list)
+        else []
+    )
 
     # 3️⃣ Exportar a Word
-    REPORT_DOCX.parent.mkdir(parents=True, exist_ok=True)
-    export_security_report_to_word(report_data, alerts, REPORT_DOCX)
+    report_docx.parent.mkdir(parents=True, exist_ok=True)
+    export_security_report_to_word(report_data, alerts, report_docx)
 
-    log.info(f"Informe final generado → {REPORT_DOCX}")
+    log.info("Informe final generado → %s", report_docx)
 
     # Salida de consola resumida
     if alerts:
-        log.warning(f"Se detectaron {len(alerts)} vulnerabilidades críticas/alto riesgo.")
+        log.warning("Se detectaron %d vulnerabilidades críticas/alto riesgo.", len(alerts))
         for a in alerts:
-            log.warning(f"- [{a['severity']}] {a['id']}: {a['title']}")
+            sev = a.get("severity", "UNKNOWN")
+            alert_id = a.get("id", "N/A")
+            title = a.get("title", "Sin título")
+            log.warning("- [%s] %s: %s", sev, alert_id, title)
     else:
         log.info("No se encontraron vulnerabilidades críticas o de alto riesgo.")
 
