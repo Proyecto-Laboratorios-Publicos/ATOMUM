@@ -45,6 +45,8 @@ try:
 except Exception:
     GoalScheduler = None  # type: ignore[assignment]
 
+__all__ = ["AutonomousRunner"]
+
 logger = logging.getLogger("atomum.runner")
 if not logger.handlers:
     _handler = logging.StreamHandler()
@@ -53,6 +55,8 @@ if not logger.handlers:
     )
     logger.addHandler(_handler)
 logger.setLevel(logging.INFO)
+
+RUNNER_AUDIT_CHAIN_KEY = "soc:shared_audit_chain"
 
 
 def _extract_secret(value: Any) -> str:
@@ -88,8 +92,17 @@ def _run_coro_sync(coro: Coroutine[Any, Any, Any]) -> Any:
     if running_loop is None:
         return asyncio.run(coro)
 
+    def _runner_in_thread() -> Any:
+        loop = asyncio.new_event_loop()
+        try:
+            asyncio.set_event_loop(loop)
+            return loop.run_until_complete(coro)
+        finally:
+            asyncio.set_event_loop(None)
+            loop.close()
+
     with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+        return pool.submit(_runner_in_thread).result()
 
 
 class AutonomousRunner:
@@ -106,13 +119,14 @@ class AutonomousRunner:
         governance: Optional[GovernanceController] = None,
         pr_approval_callback: Optional[Callable[[Any], bool]] = None,
     ) -> None:
-        self.repo_slug = (
+        resolved_slug = (
             _resolve_setting_or_env(
                 ("github_repo", "GITHUB_REPO"),
                 ("ATOMUM_GITHUB_REPO", "GITHUB_REPOSITORY"),
             )
             or repo_slug
-        )
+        ).strip()
+        self.repo_slug = resolved_slug if "/" in resolved_slug else "Proyecto-Laboratorios-Publicos/ATOMUM"
         self.context = ContextService()
         self.files = FileTools(base_dir=".")
         self.system = SystemTools()
@@ -136,6 +150,20 @@ class AutonomousRunner:
             or "gemini-2.5-flash"
         )
 
+    async def _record_runner_event(self, event_type: str, message: str) -> None:
+        """Registra un hito del ciclo autónomo en la cadena de contexto si está disponible."""
+        if hasattr(self.context, "append_chained_event"):
+            try:
+                await self.context.append_chained_event(
+                    chain_key=RUNNER_AUDIT_CHAIN_KEY,
+                    event_type=event_type,
+                    message=message,
+                    timestamp=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    max_chars=240,
+                )
+            except Exception as exc:
+                logger.debug("No se pudo encadenar evento en ContextService: %s", exc)
+
     @staticmethod
     def _fail(
         stage: str,
@@ -145,7 +173,7 @@ class AutonomousRunner:
         details: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Registra explícitamente la etapa y causa del fallo en logs y devuelve diagnóstico estructurado."""
-        logger.error(f"❌ [Runner:{stage}] {message}")
+        logger.error("❌ [Runner:%s] %s", stage, message)
         payload: Dict[str, Any] = {
             "status": status,
             "failed_stage": stage,
@@ -423,11 +451,16 @@ class AutonomousRunner:
                 ]
             },
         )
-        if llm_res.get("status") == "error":
+        if not isinstance(llm_res, dict) or llm_res.get("status") == "error":
+            err_msg = (
+                llm_res.get("error_message", "Fallo en inferencia")
+                if isinstance(llm_res, dict)
+                else "Respuesta inválida del motor de inferencia"
+            )
             return {
                 "ok": False,
                 "stage": "llm_inference",
-                "error": llm_res.get("error_message", "Fallo en inferencia"),
+                "error": err_msg,
                 "raw_content": "",
             }
 
@@ -608,15 +641,15 @@ class AutonomousRunner:
         if (not resolved_target or not resolved_goal) and GoalScheduler is not None:
             try:
                 next_goal = GoalScheduler.select_next_goal(repo_root=".")
-                scheduled_goal_id = next_goal.id
+                scheduled_goal_id = getattr(next_goal, "id", None)
                 if not resolved_target:
-                    resolved_target = next_goal.target_file or (
-                        next_goal.context_files[0]
-                        if next_goal.context_files
-                        else self.DEFAULT_TARGET_FILE
+                    next_target = getattr(next_goal, "target_file", None)
+                    ctx_files = getattr(next_goal, "context_files", None) or []
+                    resolved_target = next_target or (
+                        ctx_files[0] if ctx_files else self.DEFAULT_TARGET_FILE
                     )
                 if not resolved_goal:
-                    resolved_goal = next_goal.description
+                    resolved_goal = getattr(next_goal, "description", "") or ""
             except Exception as exc:
                 logger.warning("⚠️ [Runner:Scheduler] No se pudo consultar GoalScheduler: %s", exc)
 
@@ -634,6 +667,9 @@ class AutonomousRunner:
     ) -> dict:
         if self.governance.emergency_stop.is_triggered:
             reason = self.governance.emergency_stop.halt_reason or "EmergencyStop activo"
+            await self._record_runner_event(
+                "RUNNER_BLOCKED", f"EmergencyStop activo: {reason}"
+            )
             return self._fail(
                 "emergency_stop",
                 f"Ciclo detenido antes de iniciar por EmergencyStop: {reason}",
@@ -644,9 +680,7 @@ class AutonomousRunner:
             target_file, goal
         )
 
-        logger.info(
-            f"🚀 [Runner] Iniciando ciclo de auto-mejora sobre '{resolved_target}'..."
-        )
+        logger.info("🚀 [Runner] Iniciando ciclo de auto-mejora sobre '%s'...", resolved_target)
         await self.context.set(
             "last_runner_cycle",
             {
@@ -655,6 +689,9 @@ class AutonomousRunner:
                 "scheduled_goal_id": scheduled_goal_id,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             },
+        )
+        await self._record_runner_event(
+            "RUNNER_CYCLE_STARTED", f"Objetivo: {resolved_target}"
         )
 
         original_code = self.files.read_text_file(resolved_target)
@@ -673,7 +710,10 @@ class AutonomousRunner:
         )
         if not attempt["ok"]:
             logger.warning(
-                f"⚠️ [Runner:{attempt.get('stage', 'proposal')}] Reintentando propuesta para '{resolved_target}' tras error: {attempt['error']}"
+                "⚠️ [Runner:%s] Reintentando propuesta para '%s' tras error: %s",
+                attempt.get("stage", "proposal"),
+                resolved_target,
+                attempt["error"],
             )
             attempt = await self._request_code_proposal(
                 target_file=resolved_target,
@@ -717,7 +757,10 @@ class AutonomousRunner:
         tests_failed, test_summary = self._normalize_command_output(raw_test_output)
 
         if tests_failed:
-            self.files.write_text_file(resolved_target, original_code)
+            self._restore_workspace(resolved_target, original_code)
+            await self._record_runner_event(
+                "RUNNER_PYTEST_REVERTED", f"Reversión automática en {resolved_target}"
+            )
             return self._fail(
                 "pytest_validation",
                 "Los tests unitarios fallaron. Cambios revertidos automáticamente.",
@@ -733,7 +776,7 @@ class AutonomousRunner:
             )
 
         if not open_pr:
-            self.files.write_text_file(resolved_target, original_code)
+            self._restore_workspace(resolved_target, original_code)
             return {
                 "status": "staged_local",
                 "target_file": resolved_target,
@@ -746,7 +789,7 @@ class AutonomousRunner:
 
         allowed_pr, auth_reason = self._authorize_pr_creation(resolved_target)
         if not allowed_pr:
-            self.files.write_text_file(resolved_target, original_code)
+            self._restore_workspace(resolved_target, original_code)
             return self._fail(
                 "governance_authorization",
                 auth_reason,
@@ -778,14 +821,14 @@ class AutonomousRunner:
         )
 
         if local_git_ok:
+            owner_slug = self.repo_slug.split("/", 1)[0]
             pr_res = self.git_ops.create_pull_request(
                 title=f"[ATOMUM] {pr_title}",
                 body=pr_body,
-                head_branch=f"{self.repo_slug.split('/')[0]}:{branch_name}",
+                head_branch=f"{owner_slug}:{branch_name}",
                 repo_slug=self.repo_slug,
-            )
-            if hasattr(self.git_ops, "checkout_branch"):
-                self.git_ops.checkout_branch("main")
+            ) or {}
+            self._restore_workspace(resolved_target, original_code)
         else:
             self._restore_workspace(resolved_target, original_code)
             api_pr = self._publish_via_github_api(
@@ -813,11 +856,17 @@ class AutonomousRunner:
                     },
                 )
 
-        pr_url = pr_res.get("pr_url") or pr_res.get("html_url")
-        if pr_res.get("status") not in ("ok", "created", "created_with_approval") and not pr_url:
+        pr_url = pr_res.get("pr_url") or pr_res.get("html_url") if isinstance(pr_res, dict) else None
+        pr_status = pr_res.get("status") if isinstance(pr_res, dict) else None
+        if pr_status not in ("ok", "created", "created_with_approval") and not pr_url:
+            err_detail = (
+                (pr_res.get("message") or pr_res.get("error"))
+                if isinstance(pr_res, dict)
+                else None
+            ) or "GitHub API rechazó la creación del PR."
             return self._fail(
                 "github_pr_api",
-                pr_res.get("message") or pr_res.get("error") or "GitHub API rechazó la creación del PR.",
+                err_detail,
                 details={
                     "branch": branch_name,
                     "target_file": resolved_target,
@@ -835,7 +884,10 @@ class AutonomousRunner:
             except Exception as exc:
                 logger.warning("⚠️ [Runner:Scheduler] No se pudo marcar goal como completado: %s", exc)
 
-        logger.info(f"✅ [Runner] Pull Request abierto en {pr_url}")
+        await self._record_runner_event(
+            "RUNNER_PR_OPENED", f"{resolved_target} -> {pr_url or branch_name}"
+        )
+        logger.info("✅ [Runner] Pull Request abierto en %s", pr_url)
         return {
             "status": "pr_opened",
             "branch": branch_name,
@@ -861,7 +913,7 @@ class AutonomousRunner:
                 open_pr=open_pr,
             )
         )
-        logger.info(f"✨ [Runner] Resultado del ciclo: {result}")
+        logger.info("✨ [Runner] Resultado del ciclo: %s", result)
         return result
 
 
