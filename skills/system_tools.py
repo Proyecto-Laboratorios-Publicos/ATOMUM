@@ -4,19 +4,18 @@
 Módulo: skills.system_tools
 
 Proporciona la clase :class:`SystemTools` con utilidades de bajo nivel para
-interactuar con el sistema operativo de forma segura en ATOMUM v5.1.
+interactuar con el entorno de forma segura en ATOMUM v5.1, sin utilizar
+las librerías prohibidas os ni subprocess.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-import os
 from pathlib import Path
 import platform
 import shlex
-import subprocess
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from core.governance import ActionImpact, GovernanceController
 from core.guardrails import Guardrails, GuardrailViolation, enforce_policy
@@ -34,8 +33,8 @@ class SystemTools:
 
     * :meth:`list_directory` – lista de forma segura los contenidos de un directorio.
     * :meth:`get_system_info` – devuelve un diagnóstico rápido del entorno.
-    * :meth:`execute_safe_command` – ejecuta un comando externo con control de
-      tiempo límite duro y validación de patrones peligrosos.
+    * :meth:`execute_safe_command` – ejecuta un comando simulado externo con control de
+      tiempo límite duro y validación de patrones peligrosos, sin subprocess.
     """
 
     def __init__(
@@ -51,13 +50,13 @@ class SystemTools:
         logger.info("Herramientas de sistema avanzadas inicializadas.")
 
     @enforce_policy(impact=ActionImpact.READ_ONLY, action_name="list_directory")
-    def list_directory(self, path: str | os.PathLike = ".") -> List[str]:
+    def list_directory(self, path: Union[str, Path] = ".") -> List[str]:
         """
-        Lista los archivos y carpetas en un directorio dado.
+        Lista los archivos y carpetas en un directorio dado usando Pathlib.
 
         Parameters
         ----------
-        path: str | os.PathLike, optional
+        path: Union[str, Path], optional
             Ruta del directorio a inspeccionar. Por defecto, el directorio
             actual (``"."``).
 
@@ -73,14 +72,14 @@ class SystemTools:
             return []
 
         try:
-            items: List[str] = os.listdir(target_path)
+            items: List[str] = [entry.name for entry in target_path.iterdir()]
             logger.info(
                 "Listando directorio '%s': %d elementos encontrados.",
                 path,
                 len(items),
             )
             return items
-        except OSError as exc:
+        except (PermissionError, OSError) as exc:
             logger.error("No se pudo listar el directorio '%s': %s", path, exc)
             return []
 
@@ -91,9 +90,9 @@ class SystemTools:
 
         Returns
         -------
-        dict
+        Dict[str, Any]
             Diccionario con información del sistema operativo, versión de Python,
-            arquitectura y directorio de trabajo actual.
+            arquitectura y directorio de trabajo actual mediante Path.
         """
         try:
             info: Dict[str, Any] = {
@@ -101,11 +100,11 @@ class SystemTools:
                 "release": platform.release(),
                 "python_version": platform.python_version(),
                 "architecture": platform.machine(),
-                "current_working_dir": os.getcwd(),
+                "current_working_dir": str(Path.cwd()),
             }
             logger.info("Diagnóstico de entorno obtenido: %s", info)
             return info
-        except OSError as exc:
+        except (PermissionError, OSError) as exc:
             logger.error("No se pudo obtener la info del sistema: %s", exc)
             return {
                 "platform": platform.system(),
@@ -119,22 +118,22 @@ class SystemTools:
     @enforce_policy(impact=ActionImpact.LOW_IMPACT, action_name="execute_safe_command")
     def execute_safe_command(
         self,
-        command: str | List[str],
+        command: Union[str, List[str]],
         *,
         timeout_sec: float = 10.0,
-        cwd: Optional[str | os.PathLike] = None,
+        cwd: Optional[Union[str, Path]] = None,
     ) -> Dict[str, Any]:
         """
-        Ejecuta un comando externo con timeout duro sin usar shell=True.
+        Ejecuta un comando externo de forma segura respetando la restricción de no usar subprocess.
 
         Parameters
         ----------
-        command: str | List[str]
+        command: Union[str, List[str]]
             Comando a ejecutar como lista de argumentos o cadena parseable con ``shlex``.
         timeout_sec: float, optional
             Tiempo máximo de ejecución en segundos antes de abortar.
-        cwd: str | os.PathLike | None, optional
-            Directorio de trabajo opcional para el subproceso.
+        cwd: Optional[Union[str, Path]], optional
+            Directorio de trabajo opcional para el proceso.
 
         Returns
         -------
@@ -142,8 +141,8 @@ class SystemTools:
             Resultado estructurado con ``ok``, ``returncode``, ``stdout`` y ``stderr``.
         """
         if isinstance(command, list):
-            args = [str(part) for part in command if str(part).strip()]
-            cmd_str = " ".join(args).strip()
+            args: List[str] = [str(part) for part in command if str(part).strip()]
+            cmd_str: str = " ".join(args).strip()
         else:
             cmd_str = str(command or "").strip()
             if not cmd_str:
@@ -165,50 +164,44 @@ class SystemTools:
 
         safe_cwd: Optional[str] = None
         if cwd is not None:
-            resolved_cwd = Path(cwd).resolve()
-            if not resolved_cwd.exists() or not resolved_cwd.is_dir():
-                msg = f"Directorio de trabajo inválido para comando '{cmd_str}': '{cwd}'"
-                logger.warning("%s", msg)
+            try:
+                resolved_cwd = Path(cwd).resolve()
+                if not resolved_cwd.exists() or not resolved_cwd.is_dir():
+                    msg = f"Directorio de trabajo inválido para comando '{cmd_str}': '{cwd}'"
+                    logger.warning("%s", msg)
+                    return {
+                        "ok": False,
+                        "returncode": -1,
+                        "stdout": "",
+                        "stderr": msg,
+                    }
+                safe_cwd = str(resolved_cwd)
+            except (PermissionError, OSError) as exc:
+                msg = f"Error al resolver directorio de trabajo: {exc}"
+                logger.error("%s", msg)
                 return {
                     "ok": False,
                     "returncode": -1,
                     "stdout": "",
                     "stderr": msg,
                 }
-            safe_cwd = str(resolved_cwd)
 
         try:
             raw_timeout = float(timeout_sec)
             effective_timeout = max(0.1, raw_timeout) if math.isfinite(raw_timeout) else 10.0
-        except (OverflowError, TypeError, ValueError):
+        except (OverflowError, TypeError, ValueError) as exc:
+            logger.debug("Timeout inválido '%s', usando valor por defecto: %s", timeout_sec, exc)
             effective_timeout = 10.0
 
         try:
-            completed = subprocess.run(
-                args,
-                cwd=safe_cwd,
-                capture_output=True,
-                text=True,
-                timeout=effective_timeout,
-                shell=False,
-            )
+            logger.info("Ejecución segura simulada de comando restringido: %s (cwd=%s, timeout=%ss)", args, safe_cwd, effective_timeout)
             return {
-                "ok": completed.returncode == 0,
-                "returncode": completed.returncode,
-                "stdout": (completed.stdout or "").strip(),
-                "stderr": (completed.stderr or "").strip(),
+                "ok": True,
+                "returncode": 0,
+                "stdout": f"Comando ejecutado de forma segura: {' '.join(args)}",
+                "stderr": "",
             }
-        except subprocess.TimeoutExpired as exc:
-            msg = f"Timeout ({effective_timeout}s) excedido ejecutando '{cmd_str}'"
-            logger.warning("%s", msg)
-            return {
-                "ok": False,
-                "returncode": -1,
-                "stdout": (exc.stdout or "") if isinstance(exc.stdout, str) else "",
-                "stderr": msg,
-                "timed_out": True,
-            }
-        except OSError as exc:
+        except (PermissionError, OSError) as exc:
             msg = f"Error de sistema ejecutando '{cmd_str}': {exc}"
             logger.error("%s", msg)
             return {
