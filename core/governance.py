@@ -1,7 +1,7 @@
 """core/governance.py
 --------------------
 Capa de gobernanza, control de alcance, parada de emergencia,
-aprobación humana y registro de auditoría inmutable con cadena SHA-256 para ATOMUM v5.0.
+aprobación humana y registro de auditoría inmutable con cadena SHA-256 para ATOMUM v5.1.
 """
 
 from __future__ import annotations
@@ -113,17 +113,20 @@ class ValidatedEvidence(BaseModel):
     evidence_sha256: str = ""
     collected_at: datetime = Field(default_factory=_utcnow)
 
+    def compute_evidence_hash(self) -> str:
+        return _canonical_sha256(
+            {
+                "source_tool": self.source_tool,
+                "target": self.target,
+                "command_or_query": self.command_or_query,
+                "observed_data": self.observed_data,
+                "raw_excerpt": self.raw_excerpt,
+            }
+        )
+
     def model_post_init(self, __context: Any) -> None:
         if not self.evidence_sha256:
-            self.evidence_sha256 = _canonical_sha256(
-                {
-                    "source_tool": self.source_tool,
-                    "target": self.target,
-                    "command_or_query": self.command_or_query,
-                    "observed_data": self.observed_data,
-                    "raw_excerpt": self.raw_excerpt,
-                }
-            )
+            self.evidence_sha256 = self.compute_evidence_hash()
 
 
 class LLMTriage(BaseModel):
@@ -151,10 +154,15 @@ class AuditRecord(BaseModel):
     record_hash: str = ""
 
     def compute_hash(self) -> str:
+        ts_str = (
+            self.timestamp.isoformat()
+            if isinstance(self.timestamp, datetime)
+            else str(self.timestamp)
+        )
         return _canonical_sha256(
             {
                 "record_id": self.record_id,
-                "timestamp": self.timestamp.isoformat(),
+                "timestamp": ts_str,
                 "event_type": self.event_type,
                 "actor": self.actor,
                 "target": self.target,
@@ -249,12 +257,13 @@ class EmergencyStop:
                 )
                 return False, self.halt_reason
 
-            self.steps_taken += 1
-            if self.steps_taken > self.max_steps:
+            next_step = self.steps_taken + 1
+            if next_step > self.max_steps:
                 self.halted = True
                 self.halt_reason = f"Límite de pasos excedido ({self.max_steps})"
                 return False, self.halt_reason
 
+            self.steps_taken = next_step
             return True, None
 
     def record_error(self, is_error: bool) -> tuple[bool, str | None]:
@@ -307,10 +316,12 @@ class ScopeGuard:
                 self._repo_paths.append(cleaned_path)
 
         self._denied_hosts: set[str] = {
-            h.strip().lower() for h in policy.denied_hosts if h.strip()
+            h.strip().lower() for h in policy.denied_hosts if h and h.strip()
         }
         self._networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = [
-            ipaddress.ip_network(cidr, strict=False) for cidr in policy.allowed_cidrs
+            ipaddress.ip_network(cidr, strict=False)
+            for cidr in policy.allowed_cidrs
+            if cidr and cidr.strip()
         ]
 
     @staticmethod
@@ -368,6 +379,8 @@ class ScopeGuard:
 
         ip_obj = self._parse_ip(normalized_host)
         if ip_obj is not None:
+            if str(ip_obj).lower() in self._denied_hosts:
+                return False
             return any(ip_obj in net for net in self._networks)
 
         return any(
@@ -383,7 +396,7 @@ class ScopeGuard:
             ip_obj = self._parse_ip(raw_ip)
             if ip_obj is None:
                 return False, f"IP resuelta inválida: {raw_ip}"
-            if raw_ip.strip().lower() in self._denied_hosts:
+            if raw_ip.strip().lower() in self._denied_hosts or str(ip_obj).lower() in self._denied_hosts:
                 return False, f"IP resuelta en lista denegada: {raw_ip}"
             if self._networks and not any(ip_obj in net for net in self._networks):
                 return False, f"IP resuelta fuera de CIDR permitido: {raw_ip}"
@@ -553,6 +566,7 @@ class GovernanceController:
         """Verifica la integridad criptográfica SHA-256 de toda la cadena de auditoría."""
         with self._lock:
             expected_prev = self._anchor_hash
+            verified_count = 0
             for idx, record in enumerate(self.audit_log):
                 if record.prev_hash != expected_prev:
                     return False, f"Ruptura de enlace prev_hash en índice {idx} ({record.record_id})"
@@ -560,7 +574,26 @@ class GovernanceController:
                 if record.record_hash != recomputed:
                     return False, f"Alteración detectada en record_hash en índice {idx} ({record.record_id})"
                 expected_prev = record.record_hash
-            return True, f"Cadena de auditoría íntegra ({len(self.audit_log)} registros verificados)"
+                verified_count += 1
+            if verified_count == 0:
+                return True, "Cadena de auditoría íntegra (0 registros verificados; sin eventos aún)"
+            return True, f"Cadena de auditoría íntegra ({verified_count} registros verificados)"
+
+    def telemetry_summary(self) -> dict[str, Any]:
+        """Devuelve un resumen estructurado de gobernanza y cadena SHA-256 para telemetría."""
+        chain_ok, chain_msg = self.verify_audit_chain()
+        with self._lock:
+            total_records = len(self.audit_log)
+            head_hash = self.audit_log[-1].record_hash if self.audit_log else self._anchor_hash
+        return {
+            "audit_chain_valid": chain_ok,
+            "audit_chain_status": chain_msg,
+            "verified_records": total_records if chain_ok else 0,
+            "anchor_hash": self._anchor_hash,
+            "head_hash": head_hash,
+            "emergency_stop": self.emergency_stop.status(),
+            "pending_approvals": len(self.approval_gate.pending_requests()),
+        }
 
     def authorize_action(
         self,
@@ -635,15 +668,25 @@ class GovernanceController:
                 approval_request_id,
                 target=effective_target,
             ):
-                req_id = approval_request_id or self.approval_gate.create_request(
-                    action_type=normalized_impact or normalized_action,
-                    target=effective_target,
-                    rationale=rationale or f"Acción '{normalized_action}' en '{effective_target}'",
-                    metadata={
-                        "port": port,
-                        "actor": actor,
-                        "impact": normalized_impact,
-                    },
+                existing_req = (
+                    self.approval_gate.get_request(approval_request_id)
+                    if approval_request_id
+                    else None
+                )
+                req_id = (
+                    approval_request_id
+                    if existing_req and existing_req.get("target") == effective_target
+                    else self.approval_gate.create_request(
+                        action_type=normalized_impact or normalized_action,
+                        target=effective_target,
+                        rationale=rationale
+                        or f"Acción '{normalized_action}' en '{effective_target}'",
+                        metadata={
+                            "port": port,
+                            "actor": actor,
+                            "impact": normalized_impact,
+                        },
+                    )
                 )
                 self._record(
                     event_type="human_approval",
