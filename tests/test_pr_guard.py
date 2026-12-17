@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
+import pytest
+
 from autonomous_loop.pr_guard import ProtectedPullRequestWorkflow
 from core.governance import GovernanceController, ScopePolicy
 
@@ -37,13 +39,27 @@ def _make_governance() -> GovernanceController:
     return GovernanceController(policy)
 
 
+@pytest.fixture
+def gov_controller() -> GovernanceController:
+    """Provee un GovernanceController aislado para pruebas del flujo de PR."""
+    return _make_governance()
+
+
+@pytest.fixture
+def fake_pr_client() -> _FakePullRequestClient:
+    """Provee un cliente falso de Pull Requests que registra las llamadas."""
+    return _FakePullRequestClient()
+
+
 class TestProtectedPullRequestWorkflow:
-    def test_blocks_pr_creation_without_human_approval(self):
-        gov = _make_governance()
-        client = _FakePullRequestClient()
+    def test_blocks_pr_creation_without_human_approval(
+        self,
+        gov_controller: GovernanceController,
+        fake_pr_client: _FakePullRequestClient,
+    ) -> None:
         workflow = ProtectedPullRequestWorkflow(
-            governance=gov,
-            pr_client=client,
+            governance=gov_controller,
+            pr_client=fake_pr_client,
             approval_callback=None,  # Sin aprobación humana
         )
 
@@ -60,21 +76,23 @@ class TestProtectedPullRequestWorkflow:
         assert result.status == "pending_human_approval"
         assert result.decision.requires_human_approval is True
         assert result.decision.approval_request_id is not None
-        assert len(client.calls) == 0
+        assert len(fake_pr_client.calls) == 0
 
-    def test_rejects_invalid_ast_before_requesting_approval(self):
-        gov = _make_governance()
-        client = _FakePullRequestClient()
+    def test_rejects_invalid_ast_before_requesting_approval(
+        self,
+        gov_controller: GovernanceController,
+        fake_pr_client: _FakePullRequestClient,
+    ) -> None:
         callback_invoked = False
 
-        def _callback(_decision) -> bool:
+        def _callback(_decision: Any) -> bool:
             nonlocal callback_invoked
             callback_invoked = True
             return True
 
         workflow = ProtectedPullRequestWorkflow(
-            governance=gov,
-            pr_client=client,
+            governance=gov_controller,
+            pr_client=fake_pr_client,
             approval_callback=_callback,
         )
 
@@ -95,14 +113,16 @@ class TestProtectedPullRequestWorkflow:
         assert result.status == "rejected_ast"
         assert result.decision.code == "PR_PATCH_AST_INVALID"
         assert callback_invoked is False
-        assert len(client.calls) == 0
+        assert len(fake_pr_client.calls) == 0
 
-    def test_creates_pr_after_explicit_human_approval(self):
-        gov = _make_governance()
-        client = _FakePullRequestClient()
+    def test_creates_pr_after_explicit_human_approval(
+        self,
+        gov_controller: GovernanceController,
+        fake_pr_client: _FakePullRequestClient,
+    ) -> None:
         workflow = ProtectedPullRequestWorkflow(
-            governance=gov,
-            pr_client=client,
+            governance=gov_controller,
+            pr_client=fake_pr_client,
             approval_callback=lambda _decision: True,
         )
 
@@ -123,6 +143,6 @@ class TestProtectedPullRequestWorkflow:
         assert result.status == "created_with_approval"
         assert result.pr_info is not None
         assert result.pr_info["number"] == 42
-        assert len(client.calls) == 1
-        assert client.calls[0]["head_branch"] == "feat/governance-audit"
-        assert any(rec.event_type == "pr_created" for rec in gov.audit_log)
+        assert len(fake_pr_client.calls) == 1
+        assert fake_pr_client.calls[0]["head_branch"] == "feat/governance-audit"
+        assert any(rec.event_type == "pr_created" for rec in gov_controller.audit_log)
