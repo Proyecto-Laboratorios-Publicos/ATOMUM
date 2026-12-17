@@ -7,10 +7,25 @@ Orquestación Remota vía GitHub Actions Workers y Escáner de Puertos TCP con T
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import os
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Coroutine, Dict, Optional, Tuple, TypeVar
 
 import streamlit as st
+
+T = TypeVar("T")
+
+DEFAULT_LOG_EXCERPT_CHARS = 240
+SHARED_AUDIT_CHAIN_KEY = "soc:shared_audit_chain"
+
+
+def _bounded_log_text(raw: Any, max_chars: int = DEFAULT_LOG_EXCERPT_CHARS) -> str:
+    """Normaliza espacios y recorta limpiamente sin dejar fragmentos rotos."""
+    cleaned = " ".join(str(raw or "").replace("\x00", "").split())
+    limit = max(32, int(max_chars))
+    if len(cleaned) <= limit:
+        return cleaned
+    return f"{cleaned[: limit - 1].rstrip()}…"
 
 
 def sync_runtime_secrets() -> None:
@@ -37,7 +52,7 @@ def sync_runtime_secrets() -> None:
 # Sincronizar secretos ANTES de importar settings para que Pydantic los cargue en memoria
 sync_runtime_secrets()
 
-from config.settings import settings
+from config.settings import settings  # noqa: E402
 
 core_import_error: Optional[BaseException] = None
 try:
@@ -62,15 +77,25 @@ except Exception:
     PersistentStore = None  # type: ignore[assignment]
 
 
+@st.cache_resource
+def _get_cached_context_service() -> Optional[Any]:
+    if ContextService is None:
+        return None
+    try:
+        return ContextService()
+    except Exception:
+        return None
+
+
 def load_atomum_modular_core() -> Tuple[Any, Any, Any, Any, str]:
     if core_import_error is not None or ContextService is None or AutonomousRunner is None:
         return None, None, None, None, "Degraded / Reload Guard"
 
-    context_svc = ContextService()
+    context_svc = _get_cached_context_service()
 
     api_key = (
         settings.GEMINI_API_KEY.get_secret_value()
-        if settings.GEMINI_API_KEY
+        if getattr(settings, "GEMINI_API_KEY", None)
         else None
     )
 
@@ -174,8 +199,19 @@ def inject_css(css: str) -> None:
     st.markdown(f"<style>{css}</style>", unsafe_allow_html=True)
 
 
-def run_async(coro):
+def run_async(coro: Coroutine[Any, Any, T]) -> T:
     """Ejecuta corrutinas del núcleo modular dentro de Streamlit de forma segura."""
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+
+    if running_loop and running_loop.is_running():
+        isolated_loop = asyncio.new_event_loop()
+        try:
+            return isolated_loop.run_until_complete(coro)
+        finally:
+            isolated_loop.close()
     return asyncio.run(coro)
 
 
@@ -202,6 +238,31 @@ def get_shared_telemetry():
 shared_context_mgr, shared_persistent_store = get_shared_telemetry()
 
 
+def _record_synced_event(event_type: str, raw_details: Any) -> None:
+    """Registra el evento acotado en ContextManager y lo encadena con SHA-256 en ContextService."""
+    summary = _bounded_log_text(raw_details, max_chars=DEFAULT_LOG_EXCERPT_CHARS)
+    if shared_context_mgr is not None and hasattr(shared_context_mgr, "log_event"):
+        try:
+            shared_context_mgr.log_event(event_type, summary)
+        except Exception:
+            pass
+
+    if context_store is not None and hasattr(context_store, "append_chained_event"):
+        ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        try:
+            run_async(
+                context_store.append_chained_event(
+                    chain_key=SHARED_AUDIT_CHAIN_KEY,
+                    event_type=event_type,
+                    message=str(raw_details or ""),
+                    timestamp=ts,
+                    max_chars=DEFAULT_LOG_EXCERPT_CHARS,
+                )
+            )
+        except Exception:
+            pass
+
+
 async def _safe_context_set(key: str, value: Dict[str, Any]) -> None:
     if context_store is None:
         return
@@ -215,7 +276,7 @@ async def execute_modular_pipeline(instruction: str) -> str:
     if planner is None or inference is None:
         return "⚠️ Núcleo modular temporalmente no disponible tras recarga; probá reiniciar la app si persiste."
 
-    await _safe_context_set("last_instruction", {"prompt": instruction})
+    await _safe_context_set("last_instruction", {"prompt": _bounded_log_text(instruction, 500)})
     plan = await planner.create_plan(instruction, {"source": "streamlit_ui"})
     model_id = settings.MODEL_NAME
 
@@ -233,7 +294,7 @@ async def execute_modular_pipeline(instruction: str) -> str:
         },
     )
 
-    if result.get("status") == "error":
+    if isinstance(result, dict) and result.get("status") == "error":
         return f"⚠️ Error del motor: {result.get('error_message')}"
 
     output = (
@@ -242,8 +303,9 @@ async def execute_modular_pipeline(instruction: str) -> str:
         or result.get("text")
         or result.get("content")
         or str(result)
-    )
-    await _safe_context_set("last_output", {"response": output})
+    ) if isinstance(result, dict) else str(result)
+
+    await _safe_context_set("last_output", {"response": _bounded_log_text(output, 1500)})
     return output
 
 
@@ -285,8 +347,7 @@ with tab_ops:
                 response_output = run_async(execute_modular_pipeline(user_input))
                 st.session_state["last_response"] = response_output
                 st.session_state["last_input"] = user_input
-                if shared_context_mgr is not None:
-                    shared_context_mgr.log_event("UI_DIRECTIVE_EXECUTED", user_input[:200])
+                _record_synced_event("UI_DIRECTIVE_EXECUTED", user_input)
             except Exception as exc:
                 st.error(f"Error en el núcleo modular: {exc}")
 
@@ -427,15 +488,13 @@ with tab_self_improve:
                         "target_file": chosen_file,
                         "goal": improvement_goal,
                     },
-                )
-                if shared_context_mgr is not None:
-                    shared_context_mgr.log_event(
-                        "REMOTE_WORKER_DISPATCHED",
-                        f"self_improve sobre {chosen_file}",
-                    )
-                st.success(
-                    f"✅ Worker lanzado en GitHub Actions. [Ver ejecución en vivo]({dispatch_res['actions_url']})"
-                )
+                ) or {}
+                _record_synced_event("REMOTE_WORKER_DISPATCHED", f"self_improve sobre {chosen_file}")
+                actions_url = dispatch_res.get("actions_url") or dispatch_res.get("html_url") or ""
+                if actions_url:
+                    st.success(f"✅ Worker lanzado en GitHub Actions. [Ver ejecución en vivo]({actions_url})")
+                else:
+                    st.success("✅ Worker lanzado en GitHub Actions.")
             except Exception as exc:
                 st.error(f"❌ Error disparando worker remoto: {exc}")
 
@@ -446,15 +505,13 @@ with tab_self_improve:
                 dispatch_res = client.trigger_workflow(
                     workflow_id="autonomous_soc.yml",
                     inputs={"mode": "autonomous_cycle", "max_cycles": "5"},
-                )
-                if shared_context_mgr is not None:
-                    shared_context_mgr.log_event(
-                        "REMOTE_WORKER_DISPATCHED",
-                        "autonomous_cycle (max_cycles=5)",
-                    )
-                st.success(
-                    f"✅ Bucle autónomo iniciado en segundo plano. [Ver logs en Actions]({dispatch_res['actions_url']})"
-                )
+                ) or {}
+                _record_synced_event("REMOTE_WORKER_DISPATCHED", "autonomous_cycle (max_cycles=5)")
+                actions_url = dispatch_res.get("actions_url") or dispatch_res.get("html_url") or ""
+                if actions_url:
+                    st.success(f"✅ Bucle autónomo iniciado en segundo plano. [Ver logs en Actions]({actions_url})")
+                else:
+                    st.success("✅ Bucle autónomo iniciado en segundo plano.")
             except Exception as exc:
                 st.error(f"❌ Error disparando bucle remoto: {exc}")
 
@@ -525,7 +582,7 @@ with st.expander("📜 Bitácora Compartida del SOC (Memoria Persistente Cloud)"
             for ev in reversed(recent_events):
                 ts = ev.get("timestamp", "")
                 ev_type = ev.get("type", "EVENT")
-                details = ev.get("details", "")
+                details = _bounded_log_text(ev.get("details", ""), max_chars=DEFAULT_LOG_EXCERPT_CHARS)
                 st.markdown(f"- **`[{ev_type}]`** `{ts}` — {details}")
         else:
             st.info("Sin eventos registrados aún en PostgreSQL / Redis.")
@@ -535,14 +592,24 @@ with st.expander("📜 Bitácora Compartida del SOC (Memoria Persistente Cloud)"
 with st.expander("🩺 Telemetría y Salud del Plano de Gobernanza (SOC v5.1)"):
     if auto_runner is not None and getattr(auto_runner, "governance", None) is not None:
         chain_ok, chain_msg = auto_runner.governance.verify_audit_chain()
+        ctx_chain_ok, ctx_chain_count = (True, 0)
+        if context_store is not None and hasattr(context_store, "verify_chain"):
+            try:
+                ctx_chain_ok, ctx_chain_count = run_async(
+                    context_store.verify_chain(SHARED_AUDIT_CHAIN_KEY)
+                )
+            except Exception:
+                ctx_chain_ok, ctx_chain_count = (True, 0)
+
         col_h1, col_h2, col_h3 = st.columns(3)
         with col_h1:
             st.metric("Motor LLM", settings.MODEL_NAME)
             if inference is not None and hasattr(inference, "health_check"):
                 st.json(inference.health_check())
         with col_h2:
-            st.metric("Cadena Auditoría SHA-256", "Íntegra" if chain_ok else "Comprometida")
-            st.caption(chain_msg)
+            overall_chain_ok = bool(chain_ok and ctx_chain_ok)
+            st.metric("Cadena Auditoría SHA-256", "Íntegra" if overall_chain_ok else "Comprometida")
+            st.caption(f"{chain_msg} | ContextService: {ctx_chain_count} registros verificados")
             if shared_persistent_store is not None:
                 st.caption("Persistencia Cloud (Postgres / Redis):")
                 st.json(shared_persistent_store.health_check())
