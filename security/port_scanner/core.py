@@ -469,13 +469,19 @@ class PortScanner:
                     asyncio.open_connection(host=host, port=port),
                     timeout=self.timeout,
                 )
+                if self._is_halted():
+                    return
                 latency_ms = round((time.perf_counter() - start_ts) * 1000, 2)
 
                 banner, has_l7 = await self._grab_banner(
                     host=host, port=port, reader=reader, writer=writer
                 )
+                if self._is_halted():
+                    return
 
-                should_probe_tls = (port in TLS_PORTS) or (not has_l7 and port not in COMMON_SERVICE_MAP)
+                should_probe_tls = (port in TLS_PORTS) or (
+                    not has_l7 and port not in COMMON_SERVICE_MAP
+                )
                 observed_crypto = await self._probe_tls_metadata(
                     host=host,
                     port=port,
@@ -526,6 +532,8 @@ class PortScanner:
                     vulns,
                 )
                 self._emit_open(result)
+            except (EmergencyHaltViolation, ScopeViolation):
+                raise
             except Exception:
                 closed_result: PortResult = (host, port, False, None)
                 self._emit_close(closed_result)
@@ -538,6 +546,7 @@ class PortScanner:
                         pass
 
     async def scan_ports(self, host: str, ports: list[int]) -> None:
+        target_host = (host or "").strip()
         valid_ports: list[int] = []
         for p in dict.fromkeys(ports):
             if not isinstance(p, bool) and isinstance(p, int) and 1 <= p <= 65535:
@@ -546,7 +555,7 @@ class PortScanner:
             return
 
         self._check_governance(
-            host=host,
+            host=target_host,
             port=valid_ports[0] if len(valid_ports) == 1 else None,
         )
         self.last_cbom_assets = []
@@ -555,7 +564,10 @@ class PortScanner:
         self.last_mitre_techniques = []
         self._seen_mitre.clear()
 
-        tasks = [asyncio.create_task(self._probe_port(host=host, port=p)) for p in valid_ports]
+        tasks = [
+            asyncio.create_task(self._probe_port(host=target_host, port=p))
+            for p in valid_ports
+        ]
         await asyncio.gather(*tasks, return_exceptions=True)
 
         self.last_tls_audits.sort(key=lambda item: int(item.get("port") or 0))
