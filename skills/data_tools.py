@@ -7,13 +7,28 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Union
 
 from core.governance import ActionImpact, GovernanceController
-from core.guardrails import enforce_policy
+from core.guardrails import (
+    EmergencyHaltViolation,
+    GuardrailViolation,
+    ScopeViolation,
+    enforce_policy,
+)
 
 __all__ = ["DataTools"]
 
 logger = logging.getLogger("atomum.skills.data")
 DEFAULT_MAX_JSON_BYTES = 5 * 1024 * 1024  # 5 MB
 DEFAULT_METRICS_DECIMALS = 6
+_NUMERIC_DICT_KEYS = (
+    "value",
+    "score",
+    "risk_score",
+    "cvss",
+    "latency",
+    "latency_ms",
+    "duration",
+    "duration_ms",
+)
 
 
 def _safe_finite_float(value: Any) -> Optional[float]:
@@ -53,7 +68,7 @@ def _percentile_linear(sorted_values: List[float], pct: float) -> float:
 
 
 class DataTools:
-    """Herramientas de procesamiento de datos para ATOMUM v5.0.
+    """Herramientas de procesamiento de datos para ATOMUM v5.1.
 
     Encapsula lectura segura de archivos JSON y generación de resúmenes
     de métricas/eventos con agregación numérica estable y cumplimiento
@@ -83,7 +98,7 @@ class DataTools:
         self.max_file_bytes: int = (
             parsed_limit if parsed_limit > 0 else DEFAULT_MAX_JSON_BYTES
         )
-        print("📊 [Skills: Data] Herramientas de procesamiento de datos inicializadas.")
+        logger.info("Herramientas de procesamiento de datos inicializadas.")
 
     @enforce_policy(impact=ActionImpact.READ_ONLY, action_name="read_json_file")
     def read_json_file(self, file_path: Union[str, Path]) -> Optional[Dict[str, Any]]:
@@ -97,61 +112,50 @@ class DataTools:
             Optional[Dict[str, Any]]: Un diccionario con el contenido del JSON si la operación tiene éxito
             y la raíz es un objeto JSON, o ``None`` en caso de error.
         """
-        if not str(file_path).strip():
-            msg = "❌ [Skills: Data Error] La ruta del archivo JSON está vacía."
-            print(msg)
-            logger.warning(msg)
+        raw_path_str = str(file_path).strip() if file_path is not None else ""
+        if not raw_path_str:
+            logger.warning("La ruta del archivo JSON está vacía.")
             return None
 
-        path: Path = Path(file_path)
+        path: Path = Path(raw_path_str)
 
         if not path.is_file():
-            msg = f"❌ [Skills: Data Error] El archivo '{file_path}' no existe."
-            print(msg)
-            logger.warning(msg)
+            logger.warning("El archivo '%s' no existe.", path)
             return None
 
         try:
             file_size = path.stat().st_size
             if file_size > self.max_file_bytes:
-                msg = (
-                    f"❌ [Skills: Data Error] El archivo '{file_path}' excede el límite "
-                    f"permitido ({file_size} > {self.max_file_bytes} bytes)."
+                logger.warning(
+                    "El archivo '%s' excede el límite permitido (%d > %d bytes).",
+                    path,
+                    file_size,
+                    self.max_file_bytes,
                 )
-                print(msg)
-                logger.warning(msg)
                 return None
 
             with path.open("r", encoding="utf-8") as f:
                 data: Any = json.load(f)
 
             if not isinstance(data, dict):
-                msg = (
-                    f"❌ [Skills: Data Error] El JSON en '{file_path}' "
-                    "no contiene un objeto raíz (dict)."
+                logger.warning(
+                    "El JSON en '%s' no contiene un objeto raíz (dict).",
+                    path,
                 )
-                print(msg)
-                logger.warning(msg)
                 return None
 
-            print(f"✅ [Skills: Data] Archivo JSON leído con éxito: '{file_path}'")
+            logger.info("Archivo JSON leído con éxito: '%s'", path)
             return data
+        except (GuardrailViolation, ScopeViolation, EmergencyHaltViolation):
+            raise
         except UnicodeDecodeError as ude:
-            msg = f"❌ [Skills: Data Error] Error de codificación UTF-8 en '{file_path}': {ude}"
-            print(msg)
-            logger.error("UnicodeDecodeError leyendo %s: %s", file_path, ude)
+            logger.error("Error de codificación UTF-8 en '%s': %s", path, ude)
         except json.JSONDecodeError as jde:
-            msg = f"❌ [Skills: Data Error] No se pudo parsear el JSON: {jde}"
-            print(msg)
-            logger.error("JSONDecodeError leyendo %s: %s", file_path, jde)
+            logger.error("No se pudo parsear el JSON en '%s': %s", path, jde)
         except OSError as ose:
-            msg = f"❌ [Skills: Data Error] Error al abrir/leer el archivo: {ose}"
-            print(msg)
-            logger.error("OSError leyendo %s: %s", file_path, ose)
+            logger.error("Error al abrir/leer el archivo '%s': %s", path, ose)
         except Exception as e:
-            msg = f"❌ [Skills: Data Error] Error inesperado: {e}"
-            print(msg)
-            logger.exception("Error inesperado leyendo %s", file_path)
+            logger.exception("Error inesperado leyendo '%s': %s", path, e)
 
         return None
 
@@ -174,7 +178,13 @@ class DataTools:
             Dict[str, Any]: Diccionario con ``total_records``, ``sample_records`` y,
             cuando aplique, ``numeric_stats`` y ``status_counts``.
         """
-        safe_decimals = max(0, min(12, int(decimals))) if not isinstance(decimals, bool) else DEFAULT_METRICS_DECIMALS
+        safe_decimals = DEFAULT_METRICS_DECIMALS
+        if not isinstance(decimals, bool):
+            try:
+                safe_decimals = max(0, min(12, int(decimals)))
+            except (OverflowError, TypeError, ValueError):
+                safe_decimals = DEFAULT_METRICS_DECIMALS
+
         items: List[Any] = list(data_list) if data_list is not None else []
         total_items: int = len(items)
 
@@ -186,17 +196,21 @@ class DataTools:
         numeric_values: List[float] = []
         status_counts: Dict[str, int] = {}
 
+        def _ingest_number(num_val: Optional[float]) -> None:
+            nonlocal w_count, w_mean, w_m2, w_min, w_max
+            if num_val is None:
+                return
+            numeric_values.append(num_val)
+            w_count += 1
+            delta = num_val - w_mean
+            w_mean += delta / w_count
+            delta2 = num_val - w_mean
+            w_m2 += delta * delta2
+            w_min = num_val if w_min is None or num_val < w_min else w_min
+            w_max = num_val if w_max is None or num_val > w_max else w_max
+
         for item in items:
-            numeric = _safe_finite_float(item)
-            if numeric is not None:
-                numeric_values.append(numeric)
-                w_count += 1
-                delta = numeric - w_mean
-                w_mean += delta / w_count
-                delta2 = numeric - w_mean
-                w_m2 += delta * delta2
-                w_min = numeric if w_min is None or numeric < w_min else w_min
-                w_max = numeric if w_max is None or numeric > w_max else w_max
+            _ingest_number(_safe_finite_float(item))
 
             if isinstance(item, dict):
                 raw_status = item.get("status") or item.get("severity")
@@ -204,6 +218,10 @@ class DataTools:
                     key = str(raw_status).strip().lower()
                     if key:
                         status_counts[key] = status_counts.get(key, 0) + 1
+
+                for metric_key in _NUMERIC_DICT_KEYS:
+                    if metric_key in item:
+                        _ingest_number(_safe_finite_float(item.get(metric_key)))
 
         summary: Dict[str, Any] = {
             "total_records": total_items,
@@ -237,10 +255,11 @@ class DataTools:
         if status_counts:
             summary["status_counts"] = status_counts
 
-        print(f"📈 [Skills: Data] Resumen generado para {total_items} registros.")
+        logger.debug("Resumen generado para %d registros.", total_items)
         return summary
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
     tools = DataTools()
     tools.read_json_file("memory/atomum_memory.json")
