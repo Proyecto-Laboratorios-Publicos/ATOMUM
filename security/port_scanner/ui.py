@@ -548,9 +548,11 @@ def _build_html_report(
     ai_report: str,
     cbom_rows: list[dict[str, Any]] | None = None,
     hygiene_rows: list[dict[str, Any]] | None = None,
+    mitre_rows: list[dict[str, Any]] | None = None,
 ) -> str:
     cbom_rows = cbom_rows or []
     hygiene_rows = hygiene_rows or []
+    mitre_rows = mitre_rows or []
     total_ports_count = len(results)
     high_risks_count = sum(
         1
@@ -595,12 +597,12 @@ def _build_html_report(
 
         port_cards_html += (
             f'<div class="port-card">'
-            f"<div>"
+            f'<div class="card-body">'
             f'<span class="port-badge">Puerto {safe_port} ({safe_service})</span><br>'
-            f'<span style="font-size: 13px; color: var(--text-muted);">'
+            f'<span class="meta-line">'
             f"SO Estimado: {safe_os}{lat_html} | Versión: {safe_banner}"
             f"</span><br>"
-            f'<span style="font-size: 12px; color: var(--text-muted);">'
+            f'<span class="meta-sub">'
             f"CVEs / Riesgos: {safe_vulns}"
             f"</span>"
             f"</div>"
@@ -616,15 +618,15 @@ def _build_html_report(
             css_h = "risk-med" if missing_txt and missing_txt != "Ninguna" else "risk-low"
             h_cards += (
                 f'<div class="port-card">'
-                f"<div>"
+                f'<div class="card-body">'
                 f'<span class="port-badge">{html.escape(str(h_row.get("Endpoint", "")), quote=True)} '
                 f'— {html.escape(str(h_row.get("Host Auditado", "")), quote=True)} '
                 f'(HTTP {html.escape(str(h_row.get("HTTP", "")), quote=True)})</span><br>'
-                f'<span style="font-size: 13px; color: var(--text-muted);">'
+                f'<span class="meta-line">'
                 f'Gobernanza: {html.escape(str(h_row.get("Gobernanza / Redir", "")), quote=True)} | '
                 f'Faltantes: {html.escape(missing_txt, quote=True)}'
                 f"</span><br>"
-                f'<span style="font-size: 12px; color: var(--text-muted);">'
+                f'<span class="meta-sub">'
                 f'Observaciones: {html.escape(str(h_row.get("Observaciones", "")), quote=True)}'
                 f"</span>"
                 f"</div>"
@@ -655,15 +657,15 @@ def _build_html_report(
 
             cbom_cards_html += (
                 f'<div class="port-card">'
-                f"<div>"
+                f'<div class="card-body">'
                 f'<span class="port-badge">{html.escape(str(item.get("Activo", "")), quote=True)} '
                 f'({html.escape(str(item.get("Versión TLS", "")), quote=True)})</span><br>'
-                f'<span style="font-size: 13px; color: var(--text-muted);">'
+                f'<span class="meta-line">'
                 f'Suite: {html.escape(str(item.get("Cipher Suite", "")), quote=True)} | '
                 f'Clave: {html.escape(str(item.get("Clave Pública", "")), quote=True)} | '
                 f'KEX: {html.escape(str(item.get("Grupo KEX / PQC", "")), quote=True)}'
                 f"</span><br>"
-                f'<span style="font-size: 12px; color: var(--text-muted);">'
+                f'<span class="meta-sub">'
                 f'Remediación: {html.escape(str(item.get("Remediación", "")), quote=True)}'
                 f"</span>"
                 f"</div>"
@@ -677,6 +679,34 @@ def _build_html_report(
             '<div id="cbomSection" class="collapsible-content" style="max-height: 1200px;">'
             '<div class="port-grid" style="margin-top: 15px;">'
             f"{cbom_cards_html}"
+            "</div></div>\n"
+        )
+
+    mitre_section_html = ""
+    if mitre_rows:
+        m_cards = ""
+        for m_row in mitre_rows:
+            m_cards += (
+                f'<div class="port-card">'
+                f'<div class="card-body">'
+                f'<span class="port-badge">{html.escape(str(m_row.get("Técnica", "")), quote=True)}</span><br>'
+                f'<span class="meta-line">'
+                f'Tácticas: {html.escape(str(m_row.get("Tácticas", "")), quote=True)} | '
+                f'Acción: {html.escape(str(m_row.get("Acción Sugerida", "")), quote=True)}'
+                f"</span><br>"
+                f'<span class="meta-sub">'
+                f'Verificación: {html.escape(str(m_row.get("Verificación", "")), quote=True)}'
+                f"</span>"
+                f"</div>"
+                f'<div><span class="risk-tag risk-med">MITRE</span></div>'
+                f"</div>\n"
+            )
+        mitre_section_html = (
+            '<h2 onclick="toggleSection(\'mitreSection\')" style="margin-top: 25px;">'
+            "🎯 Correlación MITRE ATT&CK y Mitigación <span>▼</span></h2>"
+            '<div id="mitreSection" class="collapsible-content" style="max-height: 1200px;">'
+            '<div class="port-grid" style="margin-top: 15px;">'
+            f"{m_cards}"
             "</div></div>\n"
         )
 
@@ -733,6 +763,9 @@ h2 {{
     display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; transition: border-color 0.2s;
 }}
 .port-card:hover {{ border-color: var(--accent-blue); }}
+.card-body {{ flex: 1 1 620px; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }}
+.meta-line {{ font-size: 13px; color: var(--text-muted); }}
+.meta-sub {{ font-size: 12px; color: var(--text-muted); }}
 .port-badge {{ font-weight: bold; font-family: monospace; font-size: 15px; color: var(--accent-blue); }}
 .risk-tag {{ padding: 4px 10px; border-radius: 4px; font-size: 12px; font-weight: bold; text-transform: uppercase; }}
 .risk-high {{ background: rgba(248, 81, 73, 0.15); color: var(--risk-high); border: 1px solid var(--risk-high); }}
@@ -746,8 +779,8 @@ h2 {{
 .copy-btn:hover {{ background: var(--accent-blue); color: #fff; }}
 .ai-report {{
     background: var(--bg-main); border: 1px solid var(--border-color); border-radius: 8px; padding: 25px; padding-top: 45px;
-    white-space: pre-wrap; font-size: 13.5px; color: #d2d6dc; font-family: ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace;
-    max-height: 600px; overflow-y: auto;
+    white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13.5px; color: #d2d6dc;
+    font-family: ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace; max-height: 600px; overflow-y: auto;
 }}
 .collapsible-content {{ overflow: hidden; transition: max-height 0.3s ease-out; }}
 footer {{
@@ -816,6 +849,7 @@ Objetivo analizado: <strong style="color: var(--accent-blue);">{safe_target}</st
 </div>
 {hygiene_section_html}
 {cbom_section_html}
+{mitre_section_html}
 {ai_section_html}
 <footer>
 ATOMUM Modular Core v5.3 &bull; Motor Activo: Gemini AI Engine &bull; Auditoría Autónoma &amp; Post-Cuántica (CBOM)
@@ -904,6 +938,36 @@ def render_port_scanner_tab() -> None:
             st.error(f"❌ Objetivo bloqueado por seguridad: {resolved_or_error}")
             return
 
+        if "Top Puertos" in scan_profile:
+            ports_list = parse_port_range(TOP_COMMON_PORTS)
+            effective_concurrency = max(concurrency, 100)
+            effective_timeout = timeout
+        elif "Full Scan" in scan_profile:
+            ports_list = list(range(1, 65536))
+            effective_concurrency = min(max(concurrency, 500), 600)
+            effective_timeout = timeout
+            est_sec = int((65535 / effective_concurrency) * effective_timeout)
+            st.warning(
+                f"🚀 Full Scan activado: auditando los 65.535 puertos (concurrencia={effective_concurrency}, "
+                f"tiempo estimado máximo ~{est_sec}s si hay puertos filtrados)."
+            )
+        elif "Modo Animal" in scan_profile:
+            ports_list = list(range(1, 65536))
+            effective_concurrency = min(concurrency, 15)
+            effective_timeout = max(timeout, 3.0)
+            st.warning(
+                f"🦁 Modo Animal activado: barrido completo de 65.535 puertos con concurrencia reducida "
+                f"({effective_concurrency}) y timeout extendido ({effective_timeout}s). "
+                "Este proceso demorará varios minutos."
+            )
+        else:
+            effective_concurrency = concurrency
+            effective_timeout = timeout
+            ports_list = parse_port_range(ports_input)
+            if not ports_list:
+                st.error("❌ El formato de puertos especificado es inválido.")
+                return
+
         _clear_previous_scan_state()
 
         with st.spinner("🌐 Resolviendo registros DNS y metadatos del objetivo..."):
@@ -929,36 +993,6 @@ def render_port_scanner_tab() -> None:
                 f"**Aliases / CNAME:** `{aliases_str}`\n\n**Todas las IPs:** `{ips_str}`"
             )
 
-        if "Top Puertos" in scan_profile:
-            ports_list = parse_port_range(TOP_COMMON_PORTS)
-            effective_concurrency = max(concurrency, 100)
-            effective_timeout = timeout
-        elif "Full Scan" in scan_profile:
-            ports_list = list(range(1, 65536))
-            effective_concurrency = max(concurrency, 500)
-            effective_timeout = timeout
-            est_sec = int((65535 / effective_concurrency) * effective_timeout)
-            st.warning(
-                f"🚀 Full Scan activado: auditando los 65.535 puertos (concurrencia={effective_concurrency}, "
-                f"tiempo estimado máximo ~{est_sec}s si hay puertos filtrados)."
-            )
-        elif "Modo Animal" in scan_profile:
-            ports_list = list(range(1, 65536))
-            effective_concurrency = min(concurrency, 15)
-            effective_timeout = max(timeout, 3.0)
-            st.warning(
-                f"🦁 Modo Animal activado: barrido completo de 65.535 puertos con concurrencia reducida "
-                f"({effective_concurrency}) y timeout extendido ({effective_timeout}s). "
-                "Este proceso demorará varios minutos."
-            )
-        else:
-            effective_concurrency = concurrency
-            effective_timeout = timeout
-            ports_list = parse_port_range(ports_input)
-            if not ports_list:
-                st.error("❌ El formato de puertos especificado es inválido.")
-                return
-
         total_ports = len(ports_list)
         st.info(
             f"Puertos totales configurados para auditar en `{resolved_or_error}`: **{total_ports}**"
@@ -982,24 +1016,26 @@ def render_port_scanner_tab() -> None:
                 )
 
         def handle_open(result: BannerResult) -> None:
-            _host, port, _is_open, banner, service, os_guess, vulns = result
-            vulns_str = vulns if isinstance(vulns, str) else ", ".join(vulns)
-            banner_clean = banner or "Desconocido"
-            risk = _classify_risk(port, vulns_str, banner_clean)
-            mitre_ids = _infer_port_mitre_ids(port, vulns_str)
-            open_ports_data.append(
-                {
-                    "Puerto": port,
-                    "Estado": "Abierto",
-                    "Servicio": service,
-                    "SO Estimado": os_guess,
-                    "Riesgo": risk,
-                    "MITRE": ", ".join(mitre_ids),
-                    "Banner / Versión": banner_clean,
-                    "CVEs / Riesgos": vulns_str,
-                }
-            )
-            update_progress()
+            try:
+                _host, port, _is_open, banner, service, os_guess, vulns = result
+                vulns_str = vulns if isinstance(vulns, str) else ", ".join(vulns)
+                banner_clean = banner or "Desconocido"
+                risk = _classify_risk(port, vulns_str, banner_clean)
+                mitre_ids = _infer_port_mitre_ids(port, vulns_str)
+                open_ports_data.append(
+                    {
+                        "Puerto": port,
+                        "Estado": "Abierto",
+                        "Servicio": service,
+                        "SO Estimado": os_guess,
+                        "Riesgo": risk,
+                        "MITRE": ", ".join(mitre_ids),
+                        "Banner / Versión": banner_clean,
+                        "CVEs / Riesgos": vulns_str,
+                    }
+                )
+            finally:
+                update_progress()
 
         def handle_close(_result: PortResult) -> None:
             update_progress()
@@ -1127,12 +1163,12 @@ def render_port_scanner_tab() -> None:
         if results:
             df = pd.DataFrame(results)
             st.markdown("### 📊 Puertos Abiertos y Hallazgos")
-            st.dataframe(df, use_container_width=True)
+            st.dataframe(df, width="stretch")
 
             hygiene_rows = _build_web_hygiene_rows(hygiene_raw)
             if hygiene_rows:
                 st.markdown("### 🌐 Higiene Web, Cabeceras HTTP y Gobernanza")
-                st.dataframe(pd.DataFrame(hygiene_rows), use_container_width=True)
+                st.dataframe(pd.DataFrame(hygiene_rows), width="stretch")
                 for h_item in hygiene_raw:
                     if h_item.get("security_txt_found") and h_item.get("security_txt_preview"):
                         st.caption(
@@ -1155,7 +1191,7 @@ def render_port_scanner_tab() -> None:
                 kpi2.metric("Listos para PQC (ML-KEM)", f"{pqc_ready_total}/{len(cbom_rows)}")
                 kpi3.metric("Riesgo Cuántico Alto", pqc_high_risk)
 
-                st.dataframe(pd.DataFrame(cbom_rows), use_container_width=True)
+                st.dataframe(pd.DataFrame(cbom_rows), width="stretch")
             else:
                 st.info(
                     "ℹ️ Ninguno de los puertos abiertos respondió con protocolo TLS/SSL activo; "
@@ -1164,7 +1200,7 @@ def render_port_scanner_tab() -> None:
 
             if mitre_summary_rows:
                 st.markdown("### 🎯 Correlación MITRE ATT&CK y Planes de Mitigación en Memoria")
-                st.dataframe(pd.DataFrame(mitre_summary_rows), use_container_width=True)
+                st.dataframe(pd.DataFrame(mitre_summary_rows), width="stretch")
 
             ai_report_content: str = st.session_state.get("scanner_last_ai_report", "")
 
@@ -1324,6 +1360,7 @@ def render_port_scanner_tab() -> None:
                         ai_report_content,
                         cbom_rows,
                         hygiene_rows,
+                        mitre_summary_rows,
                     )
                     st.download_button(
                         label="⬇️ Descargar Reporte HTML Corporativo Avanzado (.html)",
