@@ -43,12 +43,21 @@ _PQC_SIG_TOKENS: Tuple[str, ...] = (
 
 _WEAK_TLS: set[str] = {
     "SSLV2",
+    "SSL 2.0",
     "SSLV3",
+    "SSL 3.0",
     "TLSV1",
+    "TLS 1",
     "TLSV1.0",
-    "TLSV1.1",
     "TLS 1.0",
+    "TLSV1.1",
     "TLS 1.1",
+}
+
+_TLS13_ALIASES: set[str] = {
+    "TLSV1.3",
+    "TLS 1.3",
+    "TLS1.3",
 }
 
 _DEPRECATED_CIPHERS: Tuple[str, ...] = (
@@ -85,8 +94,20 @@ _REMEDIATION_CATALOG: Dict[str, str] = {
     "WEAK_RSA_KEY": (
         "Rotate X.509 certificate to RSA >= 3072 bits or ECDSA P-384 as pre-PQC transition."
     ),
+    "WEAK_ECC_KEY": (
+        "Upgrade elliptic curve key to P-256/P-384 or X25519 and enforce strong signature algorithms."
+    ),
+    "WEAK_ECC_CURVE": (
+        "Upgrade elliptic curve to P-256/P-384 or X25519 and disable weak curves."
+    ),
     "CERT_EXPIRED": (
         "Renew expired X.509 certificate and automate rotation lifecycle."
+    ),
+    "CERT_EXPIRING_SOON": (
+        "Schedule X.509 certificate renewal before expiration and verify automated renewal jobs."
+    ),
+    "SELF_SIGNED_CERT": (
+        "Replace self-signed certificate with a certificate issued by a trusted CA or internal PKI."
     ),
     "NO_PQC_KEY_EXCHANGE": (
         "Enable hybrid Post-Quantum key exchange (e.g., X25519MLKEM768) in TLS 1.3 endpoints."
@@ -127,31 +148,38 @@ class CBOMAsset(BaseModel):
     cbom_sha256: str = ""
     observed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
+    def compute_cbom_hash(self) -> str:
+        canonical = json.dumps(
+            {
+                "asset_id": self.asset_id,
+                "target": self.target,
+                "port": self.port,
+                "protocol": self.protocol,
+                "tls_version": self.tls_version,
+                "cipher_suite": self.cipher_suite,
+                "key_algorithm": self.key_algorithm,
+                "key_bits": self.key_bits,
+                "signature_algorithm": self.signature_algorithm,
+                "key_exchange_group": self.key_exchange_group,
+                "pqc_ready": self.pqc_ready,
+                "quantum_risk_level": self.quantum_risk_level,
+                "pqc_readiness": self.pqc_readiness,
+                "posture_flags": self.posture_flags,
+                "mitre_techniques": self.mitre_techniques,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def verify_integrity(self) -> bool:
+        """Verifica si el hash SHA-256 almacenado coincide con el contenido actual del activo."""
+        return bool(self.cbom_sha256) and self.cbom_sha256 == self.compute_cbom_hash()
+
     def model_post_init(self, __context: Any) -> None:
         if not self.cbom_sha256:
-            canonical = json.dumps(
-                {
-                    "asset_id": self.asset_id,
-                    "target": self.target,
-                    "port": self.port,
-                    "protocol": self.protocol,
-                    "tls_version": self.tls_version,
-                    "cipher_suite": self.cipher_suite,
-                    "key_algorithm": self.key_algorithm,
-                    "key_bits": self.key_bits,
-                    "signature_algorithm": self.signature_algorithm,
-                    "key_exchange_group": self.key_exchange_group,
-                    "pqc_ready": self.pqc_ready,
-                    "quantum_risk_level": self.quantum_risk_level,
-                    "pqc_readiness": self.pqc_readiness,
-                    "posture_flags": self.posture_flags,
-                    "mitre_techniques": self.mitre_techniques,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-                default=str,
-            )
-            self.cbom_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            self.cbom_sha256 = self.compute_cbom_hash()
 
 
 class ServiceEnrichmentResult(BaseModel):
@@ -215,6 +243,13 @@ def _has_pqc_signal(kex_group: Optional[str], sig_alg: Optional[str]) -> bool:
     return any(tok in kex_upper for tok in _PQC_KEX_TOKENS) or any(
         tok in sig_upper for tok in _PQC_SIG_TOKENS
     )
+
+
+def _is_tls13(tls_ver: Optional[str]) -> bool:
+    if not tls_ver:
+        return False
+    normalized = " ".join(tls_ver.strip().upper().split())
+    return normalized in _TLS13_ALIASES
 
 
 _BUILTIN_CPE_ENTRIES: List[Dict[str, Any]] = [
@@ -407,9 +442,17 @@ class OfflineCPERepository:
                 mitre_techs.append(MitreTechnique.EXPLOIT_PUBLIC_FACING_APPLICATION.id)
 
             candidates = {c for c in [product, vendor, *aliases] if c}
-            versioned_keys = (
-                {f"{c}:{version.lower()}" for c in candidates} if version else set()
-            )
+            versioned_keys: set[str] = set()
+            if version:
+                ver_low = version.lower()
+                for c in candidates:
+                    versioned_keys.add(f"{c}:{ver_low}")
+                    base_match = re.match(r"^(\d+(?:\.\d+){0,2})", ver_low)
+                    if base_match:
+                        versioned_keys.add(f"{c}:{base_match.group(1)}")
+                    major_match = re.match(r"^(\d+)", ver_low)
+                    if major_match:
+                        versioned_keys.add(f"{c}:{major_match.group(1)}")
 
             matched_by: Optional[str] = None
             if versioned_keys & token_set:
@@ -503,7 +546,7 @@ class CBOMAnalyzer:
             if code and sev in {"CRITICAL", "HIGH", "MEDIUM"}:
                 _add_flag(f"{code}:{sev}", code)
 
-        if tls_ver and tls_ver.upper() in _WEAK_TLS:
+        if tls_ver and " ".join(tls_ver.upper().split()) in _WEAK_TLS:
             _add_flag(f"WEAK_TLS_VERSION:{tls_ver}", "WEAK_TLS_VERSION")
 
         if cipher:
@@ -523,12 +566,12 @@ class CBOMAnalyzer:
             if "RSA" in alg_upper and key_bits < 2048:
                 _add_flag(f"WEAK_RSA_KEY_SIZE:{key_bits}b", "WEAK_RSA_KEY")
             elif ("EC" in alg_upper or "ECDSA" in alg_upper) and key_bits < 256:
-                _add_flag(f"WEAK_ECC_KEY_SIZE:{key_bits}b", "WEAK_RSA_KEY")
+                _add_flag(f"WEAK_ECC_KEY_SIZE:{key_bits}b", "WEAK_ECC_KEY")
 
         has_weak_or_legacy = any(
             token in f
             for f in flags
-            for token in ("WEAK_", "DEPRECATED_", "CERT_EXPIRED")
+            for token in ("WEAK_", "DEPRECATED_", "CERT_EXPIRED", "SELF_SIGNED_CERT")
         )
 
         if not pqc_ready and (tls_ver or cipher or key_alg or kex_group):
@@ -548,16 +591,18 @@ class CBOMAnalyzer:
             pqc_readiness = "classical_tls_needs_pqc_migration"
 
         explicit_risk = str(data.get("quantum_risk_level", "")).upper().strip()
-        if explicit_risk in {"LOW", "MEDIUM", "HIGH"}:
+        if explicit_risk in {"LOW", "MEDIUM", "HIGH", "UNKNOWN"}:
             quantum_risk_level = explicit_risk
         elif no_crypto_telemetry and not has_weak_or_legacy:
             quantum_risk_level = "UNKNOWN"
         elif pqc_ready and not has_weak_or_legacy:
             quantum_risk_level = "LOW"
-        elif tls_ver == "TLSv1.3" and not has_weak_or_legacy:
+        elif has_weak_or_legacy:
+            quantum_risk_level = "HIGH"
+        elif _is_tls13(tls_ver):
             quantum_risk_level = "MEDIUM"
         else:
-            quantum_risk_level = "HIGH"
+            quantum_risk_level = "MEDIUM" if tls_ver else "HIGH"
 
         resolved_port = port if port is not None else _parse_int_safe(data.get("port"))
         asset_id = (
