@@ -17,6 +17,7 @@ T = TypeVar("T")
 
 DEFAULT_LOG_EXCERPT_CHARS = 240
 SHARED_AUDIT_CHAIN_KEY = "soc:shared_audit_chain"
+BITACORA_CACHE_KEY = "soc_bitacora_events"
 
 
 def _bounded_log_text(raw: Any, max_chars: int = DEFAULT_LOG_EXCERPT_CHARS) -> str:
@@ -238,6 +239,16 @@ def get_shared_telemetry():
 shared_context_mgr, shared_persistent_store = get_shared_telemetry()
 
 
+def _refresh_bitacora_cache(limit: int = 25) -> None:
+    if shared_context_mgr is None or not hasattr(shared_context_mgr, "get_recent_events"):
+        st.session_state[BITACORA_CACHE_KEY] = []
+        return
+    try:
+        st.session_state[BITACORA_CACHE_KEY] = shared_context_mgr.get_recent_events(limit=limit)
+    except Exception:
+        st.session_state[BITACORA_CACHE_KEY] = []
+
+
 def _record_synced_event(event_type: str, raw_details: Any) -> None:
     """Registra el evento acotado en ContextManager y lo encadena con SHA-256 en ContextService."""
     summary = _bounded_log_text(raw_details, max_chars=DEFAULT_LOG_EXCERPT_CHARS)
@@ -261,6 +272,8 @@ def _record_synced_event(event_type: str, raw_details: Any) -> None:
             )
         except Exception:
             pass
+
+    _refresh_bitacora_cache(limit=25)
 
 
 async def _safe_context_set(key: str, value: Dict[str, Any]) -> None:
@@ -574,16 +587,57 @@ with st.expander("📜 Bitácora Compartida del SOC (Memoria Persistente Cloud)"
     col_log_btn, _ = st.columns([1, 4])
     with col_log_btn:
         if st.button("🔄 Refrescar Eventos"):
+            _refresh_bitacora_cache(limit=25)
             st.rerun()
 
+    if BITACORA_CACHE_KEY not in st.session_state:
+        _refresh_bitacora_cache(limit=25)
+
     if shared_context_mgr is not None:
-        recent_events = shared_context_mgr.get_recent_events(limit=15)
+        recent_events = st.session_state.get(BITACORA_CACHE_KEY) or []
         if recent_events:
-            for ev in reversed(recent_events):
+            ordered_events = list(reversed(recent_events))
+            for ev in ordered_events:
+                ev_id = ev.get("id", "?")
                 ts = ev.get("timestamp", "")
                 ev_type = ev.get("type", "EVENT")
                 details = _bounded_log_text(ev.get("details", ""), max_chars=DEFAULT_LOG_EXCERPT_CHARS)
-                st.markdown(f"- **`[{ev_type}]`** `{ts}` — {details}")
+                st.markdown(f"- `#{ev_id}` **`[{ev_type}]`** `{ts}` — {details}")
+
+            if hasattr(shared_context_mgr, "delete_selected_events"):
+                st.markdown("---")
+                option_map = {
+                    f"#{ev.get('id', '?')} · {ev.get('timestamp', '')} · [{ev.get('type', 'EVENT')}] — "
+                    f"{_bounded_log_text(ev.get('details', ''), max_chars=75)}": ev
+                    for ev in ordered_events
+                }
+                selected_labels = st.multiselect(
+                    "Seleccioná qué registros puntuales querés eliminar de la bitácora:",
+                    options=list(option_map.keys()),
+                    key="bitacora_delete_multiselect",
+                )
+                if selected_labels and st.button("🗑️ Eliminar Seleccionados"):
+                    chosen_events = [option_map[lbl] for lbl in selected_labels]
+                    db_ids = [
+                        e.get("db_id")
+                        for e in chosen_events
+                        if isinstance(e.get("db_id"), int) and not isinstance(e.get("db_id"), bool)
+                    ]
+                    fps = [
+                        str(e.get("fingerprint"))
+                        for e in chosen_events
+                        if e.get("fingerprint")
+                    ]
+                    del_res = shared_context_mgr.delete_selected_events(
+                        event_ids=db_ids,
+                        fingerprints=fps,
+                    )
+                    _refresh_bitacora_cache(limit=25)
+                    st.success(
+                        f"Registros eliminados en BD: {del_res.get('deleted_db', 0)} · "
+                        f"Restantes en vista: {del_res.get('remaining_events', 0)}"
+                    )
+                    st.rerun()
         else:
             st.info("Sin eventos registrados aún en PostgreSQL / Redis.")
     else:
