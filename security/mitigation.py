@@ -53,6 +53,7 @@ CRYPTO_FINDING_MITRE_MAP: Dict[str, str] = {
     "CERT_EXPIRING_SOON": MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id,
     "SELF_SIGNED_CERT": MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id,
     "WEAK_RSA_KEY": MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id,
+    "WEAK_ECC_KEY": MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id,
     "WEAK_ECC_CURVE": MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id,
     "WEAK_SIGNATURE_ALGORITHM": MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id,
     "NO_PQC_KEY_EXCHANGE": MitreTechnique.NETWORK_SNIFFING.id,
@@ -80,6 +81,7 @@ _CRYPTO_ACTIONS: Dict[str, str] = {
     "CERT_EXPIRING_SOON": "Schedule X.509 Certificate Renewal Before Expiration",
     "SELF_SIGNED_CERT": "Replace Self-Signed Certificate with Trusted PKI Issuance",
     "WEAK_RSA_KEY": "Rotate Asymmetric Key to RSA-3072/ECDSA-P384 (Pre-PQC Transition)",
+    "WEAK_ECC_KEY": "Upgrade Elliptic Curve Key to P-256/P-384 or X25519",
     "WEAK_ECC_CURVE": "Upgrade Elliptic Curve to P-256/P-384 or X25519",
     "WEAK_SIGNATURE_ALGORITHM": "Re-issue Certificate with SHA-256/SHA-384 Signature",
     "NO_PQC_KEY_EXCHANGE": "Enable Hybrid Post-Quantum Key Exchange (X25519MLKEM768)",
@@ -184,6 +186,25 @@ class MitigationEngine:
 
         return raw_host, parsed_port
 
+    @staticmethod
+    def _compute_entry_hash(entry: Dict[str, Any]) -> str:
+        canonical_payload = json.dumps(
+            {
+                "technique_id": entry.get("technique_id"),
+                "tactic": entry.get("tactic"),
+                "action_taken": entry.get("action_taken"),
+                "target": entry.get("target"),
+                "port": entry.get("port"),
+                "approval_request_id": entry.get("approval_request_id"),
+                "prev_hash": entry.get("prev_hash"),
+                "timestamp": entry.get("timestamp"),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        return hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
+
     def _resolve_mitre_context(self, technique_id: str) -> Tuple[Optional[str], Optional[str]]:
         """Resuelve nombre de técnica y táctica asociada en memoria."""
         tech = MitreTechnique.from_id(technique_id)
@@ -202,7 +223,10 @@ class MitigationEngine:
         if technique_id in HIGH_IMPACT_TECHNIQUES:
             return ActionImpact.STATE_MUTATION
         lowered = action.lower()
-        if any(token in lowered for token in ("disable", "isolate", "revoke", "quarantine", "purge", "rotate")):
+        if any(
+            token in lowered
+            for token in ("disable", "isolate", "revoke", "quarantine", "purge", "rotate")
+        ):
             return ActionImpact.STATE_MUTATION
         return ActionImpact.LOW_IMPACT
 
@@ -225,7 +249,11 @@ class MitigationEngine:
             impact=impact,
             verification_step=f"Re-audit target posture and confirm control for {normalized} ({action})",
             rollback_hint=f"Revert configuration change or restore previous baseline for {normalized}",
-            tags=("mitre-attack", "in-memory", impact.value if hasattr(impact, "value") else str(impact)),
+            tags=(
+                "mitre-attack",
+                "in-memory",
+                impact.value if hasattr(impact, "value") else str(impact),
+            ),
         )
 
     def _execute_governed_mitigation(
@@ -243,23 +271,7 @@ class MitigationEngine:
         )
         prev_hash = self.history[-1]["record_sha256"] if self.history else "GENESIS"
 
-        canonical_payload = json.dumps(
-            {
-                "technique_id": plan.technique_id,
-                "tactic": plan.tactic,
-                "action_taken": plan.action,
-                "target": target,
-                "port": port,
-                "approval_request_id": approval_request_id,
-                "prev_hash": prev_hash,
-                "timestamp": timestamp,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        record_sha256 = hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
-
-        record: Dict[str, Any] = {
+        base_entry: Dict[str, Any] = {
             "technique_id": plan.technique_id,
             "technique_name": plan.technique_name,
             "tactic": plan.tactic,
@@ -274,35 +286,33 @@ class MitigationEngine:
             "context": dict(context) if isinstance(context, dict) else {},
             "timestamp": timestamp,
             "prev_hash": prev_hash,
-            "record_sha256": record_sha256,
         }
-        self.history.append(record)
-        return record
+        base_entry["record_sha256"] = self._compute_entry_hash(base_entry)
+        self.history.append(base_entry)
+
+        if self.governance is not None:
+            self.governance.record_execution_result(
+                actor=self.actor_name,
+                action_type=plan.impact,
+                target=target,
+                success=True,
+            )
+        return base_entry
 
     def verify_history_chain(self) -> bool:
         """Verifica la integridad criptográfica encadenada del historial en memoria."""
         expected_prev = "GENESIS"
         for entry in self.history:
+            if not isinstance(entry, dict):
+                return False
             if entry.get("prev_hash") != expected_prev:
                 return False
-            canonical_payload = json.dumps(
-                {
-                    "technique_id": entry.get("technique_id"),
-                    "tactic": entry.get("tactic"),
-                    "action_taken": entry.get("action_taken"),
-                    "target": entry.get("target"),
-                    "port": entry.get("port"),
-                    "approval_request_id": entry.get("approval_request_id"),
-                    "prev_hash": entry.get("prev_hash"),
-                    "timestamp": entry.get("timestamp"),
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-            computed = hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
-            if computed != entry.get("record_sha256"):
+            stored_hash = entry.get("record_sha256")
+            if not isinstance(stored_hash, str) or not stored_hash:
                 return False
-            expected_prev = str(entry.get("record_sha256"))
+            if self._compute_entry_hash(entry) != stored_hash:
+                return False
+            expected_prev = stored_hash
         return True
 
     def apply_mitigation(
@@ -389,6 +399,14 @@ class MitigationEngine:
                 approval_request_id=approval_req_id,
             )
         except (EmergencyHaltViolation, ScopeViolation, GuardrailViolation) as exc:
+            if self.governance is not None:
+                self.governance.record_execution_result(
+                    actor=self.actor_name,
+                    action_type=plan.impact,
+                    target=target,
+                    success=False,
+                    error_detail=str(exc),
+                )
             return {
                 "technique_id": normalized_tech,
                 "technique_name": plan.technique_name,
@@ -456,8 +474,10 @@ class MitigationEngine:
         else:
             raise ValueError("cbom_asset debe ser un CBOMAsset o diccionario válido.")
 
-        target = str(data.get("target") or data.get("asset_id") or "soc.endpoint.local")
-        port = data.get("port")
+        raw_target = data.get("target") or data.get("asset_id") or "soc.endpoint.local"
+        clean_target, resolved_port = self._extract_target_and_port(
+            {"target": raw_target, "port": data.get("port")}
+        )
         posture_flags: List[str] = data.get("posture_flags") or []
         remediation_hints: List[str] = data.get("remediation_hints") or []
 
@@ -472,8 +492,8 @@ class MitigationEngine:
             processed_techniques.add(technique_id)
 
             ctx: Dict[str, Any] = {
-                "target": target,
-                "port": port,
+                "target": clean_target,
+                "port": resolved_port,
                 "crypto_finding_code": code,
                 "posture_flags": posture_flags,
                 "remediation_hints": remediation_hints,
