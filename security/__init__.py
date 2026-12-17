@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """Paquete principal de seguridad, correlación MITRE ATT&CK y auditoría de ATOMUM.
 
 Opera íntegramente en memoria y sobre catálogos locales sin requerir archivos satélite.
