@@ -100,6 +100,12 @@ class _AtRestCipher:
     def enabled(self) -> bool:
         return self._enabled
 
+    @property
+    def mode(self) -> str:
+        if not self._enabled:
+            return "disabled"
+        return "fernet" if self._fernet is not None else "hmac_stream"
+
     def _xor_stream(self, data: bytes, nonce: bytes) -> bytes:
         out = bytearray()
         counter = 0
@@ -141,6 +147,8 @@ class _AtRestCipher:
             return self._fernet.decrypt(token).decode("utf-8")
         if body.startswith("hmac:"):
             raw = base64.urlsafe_b64decode(body[len("hmac:") :].encode("ascii"))
+            if len(raw) < 48:
+                raise ValueError("Payload cifrado con formato HMAC inválido o truncado.")
             nonce, mac, ct = raw[:16], raw[16:48], raw[48:]
             expected_mac = hmac.new(self._key_bytes, nonce + ct, hashlib.sha256).digest()
             if not hmac.compare_digest(mac, expected_mac):
@@ -283,6 +291,30 @@ class PersistentStore:
         while len(self._local_store) > self.max_local_entries:
             self._local_store.popitem(last=False)
 
+    @staticmethod
+    def _parse_envelope_dict(raw_envelope: Any) -> Optional[Dict[str, Any]]:
+        if raw_envelope is None:
+            return None
+        try:
+            parsed = (
+                json.loads(raw_envelope)
+                if isinstance(raw_envelope, str)
+                else raw_envelope
+            )
+            if isinstance(parsed, dict):
+                return parsed
+            return None
+        except Exception:
+            return None
+
+    def _cache_local_envelope(self, full_key: str, raw_envelope: Any) -> None:
+        env_dict = self._parse_envelope_dict(raw_envelope)
+        if env_dict is None:
+            return
+        self._local_store[full_key] = env_dict
+        self._local_store.move_to_end(full_key)
+        self._rotate_local_if_needed()
+
     def _encode_envelope(self, value: Any, ttl_seconds: Optional[int] = None) -> str:
         now = datetime.now(timezone.utc)
         effective_ttl = (
@@ -301,6 +333,7 @@ class PersistentStore:
             "updated_at": now.isoformat(),
             "expires_at": expires_at,
             "encrypted": self._cipher.enabled,
+            "encryption_mode": self._cipher.mode,
             "data": protected_data,
         }
         return json.dumps(envelope, ensure_ascii=False)
@@ -338,9 +371,7 @@ class PersistentStore:
         encoded = self._encode_envelope(value, ttl_seconds=ttl_seconds)
         envelope_dict = json.loads(encoded)
 
-        self._local_store[full_key] = envelope_dict
-        self._local_store.move_to_end(full_key)
-        self._rotate_local_if_needed()
+        self._cache_local_envelope(full_key, envelope_dict)
 
         if ttl_seconds and ttl_seconds > 0:
             await self._redis_call("SETEX", full_key, int(ttl_seconds), encoded)
@@ -362,6 +393,8 @@ class PersistentStore:
                         (full_key, Json(envelope_dict)),
                     )
                     conn.commit()
+                    self._db_available = True
+                    self._db_error = None
                 finally:
                     cur.close()
                     conn.close()
@@ -388,13 +421,7 @@ class PersistentStore:
         if redis_raw is not None:
             decoded = self._decode_envelope(redis_raw)
             if decoded is not None:
-                try:
-                    self._local_store[full_key] = (
-                        json.loads(redis_raw) if isinstance(redis_raw, str) else redis_raw
-                    )
-                    self._rotate_local_if_needed()
-                except Exception:
-                    pass
+                self._cache_local_envelope(full_key, redis_raw)
                 return decoded
 
         # 3. Persistencia durable en PostgreSQL
@@ -411,8 +438,7 @@ class PersistentStore:
                     if row and row[0] is not None:
                         decoded = self._decode_envelope(row[0])
                         if decoded is not None:
-                            self._local_store[full_key] = row[0]
-                            self._rotate_local_if_needed()
+                            self._cache_local_envelope(full_key, row[0])
                             return decoded
                 finally:
                     cur.close()
@@ -471,10 +497,14 @@ class PersistentStore:
                 try:
                     cur.execute("DELETE FROM system_metadata WHERE key = %s;", (full_key,))
                     conn.commit()
+                    self._db_available = True
+                    self._db_error = None
                 finally:
                     cur.close()
                     conn.close()
             except Exception as exc:
+                self._db_available = False
+                self._db_error = str(exc)
                 logger.warning("No se pudo eliminar '%s' en PostgreSQL: %s", key, exc)
 
     def purge_expired_local(self) -> int:
@@ -482,6 +512,9 @@ class PersistentStore:
         now = datetime.now(timezone.utc)
         expired_keys = []
         for k, env in self._local_store.items():
+            if not isinstance(env, dict):
+                expired_keys.append(k)
+                continue
             exp = env.get("expires_at")
             if exp and now >= datetime.fromisoformat(exp):
                 expired_keys.append(k)
@@ -522,5 +555,7 @@ class PersistentStore:
             "postgres_available": self._db_available,
             "postgres_error": self._db_error,
             "encryption_at_rest": self._cipher.enabled,
+            "encryption_mode": self._cipher.mode,
+            "cryptography_available": Fernet is not None,
             "local_entries": len(self._local_store),
         }
