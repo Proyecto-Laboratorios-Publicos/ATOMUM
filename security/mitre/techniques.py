@@ -3,7 +3,13 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
+from security.mitre.tactics import MitreTactic
+
 __all__ = ["MitreTechnique"]
+
+
+def _normalize_label(text: str) -> str:
+    return " ".join(text.strip().lower().replace("_", " ").replace("-", " ").split())
 
 
 class MitreTechnique(Enum):
@@ -64,10 +70,17 @@ class MitreTechnique(Enum):
 
     @property
     def id(self) -> str:
+        """Devuelve el identificador oficial de la técnica (por ejemplo, 'T1046')."""
         return self.technique_id
+
+    @property
+    def tactic_enum(self) -> MitreTactic | None:
+        """Devuelve la instancia de MitreTactic asociada si coincide con el catálogo."""
+        return MitreTactic.parse(self.tactic)
 
     @classmethod
     def from_id(cls, technique_id: str | None) -> MitreTechnique | None:
+        """Busca una técnica por su ID MITRE (por ejemplo, 'T1046')."""
         if not isinstance(technique_id, str):
             return None
         normalized = technique_id.strip().upper()
@@ -80,47 +93,77 @@ class MitreTechnique(Enum):
 
     @classmethod
     def from_name(cls, name: str | None) -> MitreTechnique | None:
+        """Busca una técnica por nombre legible o nombre de miembro del Enum."""
         if not isinstance(name, str):
             return None
-        normalized = name.strip().lower()
+        normalized = _normalize_label(name)
         if not normalized:
             return None
         for member in cls:
-            if member.value.lower() == normalized or member.name.lower() == normalized:
+            if (
+                _normalize_label(member.value) == normalized
+                or _normalize_label(member.name) == normalized
+            ):
                 return member
         return None
 
     @classmethod
-    def for_tactic(cls, tactic: str | None) -> list[MitreTechnique]:
+    def parse(cls, value: MitreTechnique | str | None) -> MitreTechnique | None:
+        """Resuelve una técnica desde una instancia, un ID ('T1046') o un nombre."""
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, str):
+            return None
+        return cls.from_id(value) or cls.from_name(value)
+
+    @classmethod
+    def for_tactic(cls, tactic: MitreTactic | str | None) -> list[MitreTechnique]:
+        """Devuelve las técnicas asociadas a una táctica (por MitreTactic, ID o nombre)."""
+        if tactic is None:
+            return []
+
+        resolved_tactic = MitreTactic.parse(tactic)
+        if resolved_tactic is not None:
+            target = _normalize_label(resolved_tactic.tactic_name)
+            return [
+                member
+                for member in cls
+                if _normalize_label(member.tactic) == target
+                or member.tactic_enum == resolved_tactic
+            ]
+
         if not isinstance(tactic, str):
             return []
-        target = tactic.strip().lower()
+        target = _normalize_label(tactic)
         if not target:
             return []
-        return [member for member in cls if member.tactic.lower() == target]
+        return [member for member in cls if _normalize_label(member.tactic) == target]
 
     @classmethod
     def search(cls, query: str | None) -> list[MitreTechnique]:
+        """Busca técnicas por coincidencia parcial en ID, nombre, enum o táctica."""
         if not isinstance(query, str):
             return []
-        q = query.strip().lower()
+        q = _normalize_label(query)
         if not q:
             return []
         return [
             member
             for member in cls
-            if q in member.technique_id.lower()
-            or q in member.value.lower()
-            or q in member.name.lower()
-            or q in member.tactic.lower()
+            if q in _normalize_label(member.technique_id)
+            or q in _normalize_label(member.value)
+            or q in _normalize_label(member.name)
+            or q in _normalize_label(member.tactic)
         ]
 
     @classmethod
     def all_ids(cls) -> list[str]:
+        """Devuelve la lista de IDs MITRE en el orden definido en el Enum."""
         return [member.technique_id for member in cls]
 
     @classmethod
     def all_tactics(cls) -> list[str]:
+        """Devuelve la lista ordenada sin duplicados de tácticas presentes en el Enum."""
         tactics: list[str] = []
         for member in cls:
             if member.tactic not in tactics:
@@ -128,11 +171,14 @@ class MitreTechnique(Enum):
         return tactics
 
     def to_dict(self) -> dict[str, Any]:
+        """Serializa la técnica a un diccionario estructurado."""
+        tactic_obj = self.tactic_enum
         return {
             "enum_name": self.name,
             "id": self.technique_id,
             "name": self.value,
             "tactic": self.tactic,
+            "tactic_id": tactic_obj.id if tactic_obj is not None else None,
         }
 
     def __str__(self) -> str:
