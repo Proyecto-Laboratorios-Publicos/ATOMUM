@@ -51,24 +51,39 @@ class MitreMapping:
 
     @staticmethod
     def _normalize_id(item: str | MitreTactic | MitreTechnique | None) -> str:
+        """Normaliza una táctica o técnica (instancia, ID o nombre) a identificador en mayúsculas."""
         if item is None:
             return ""
         if isinstance(item, (MitreTactic, MitreTechnique)):
             return item.id.strip().upper()
         if not isinstance(item, str):
             return ""
+
+        parsed_tech = MitreTechnique.parse(item)
+        if parsed_tech is not None:
+            return parsed_tech.id.strip().upper()
+
+        parsed_tactic = MitreTactic.parse(item)
+        if parsed_tactic is not None:
+            return parsed_tactic.id.strip().upper()
+
         return item.strip().upper()
 
     def _resolve_tactic_key(self, tactic: str | MitreTactic | None) -> str:
+        """Resuelve una táctica a su clave normalizada (por ejemplo, 'TA0007')."""
         if isinstance(tactic, MitreTactic):
             return tactic.id.strip().upper()
-        normalized = self._normalize_id(tactic)
+        if not isinstance(tactic, str):
+            return ""
+
+        parsed = MitreTactic.parse(tactic)
+        if parsed is not None:
+            return parsed.id.strip().upper()
+
+        normalized = tactic.strip().upper()
         if not normalized:
             return ""
-        if normalized in self.mappings:
-            return normalized
-        tactic_enum = MitreTactic.from_id(normalized) or MitreTactic.from_name(normalized)
-        return tactic_enum.id.strip().upper() if tactic_enum is not None else normalized
+        return normalized
 
     def get_techniques(self, tactic_id: str | MitreTactic) -> list[str]:
         """Obtiene una copia de las técnicas mapeadas a una táctica específica."""
