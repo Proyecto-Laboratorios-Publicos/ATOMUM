@@ -44,7 +44,13 @@ __all__ = [
 def __getattr__(name: str) -> Any:
     """Carga perezosa de la interfaz Streamlit para no penalizar imports headless/CLI."""
     if name == "render_port_scanner_tab":
-        from .ui import render_port_scanner_tab
+        try:
+            from .ui import render_port_scanner_tab
 
-        return render_port_scanner_tab
+            return render_port_scanner_tab
+        except ImportError as exc:
+            raise ImportError(
+                "No se pudo cargar render_port_scanner_tab desde security.port_scanner.ui: "
+                f"{exc}"
+            ) from exc
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
