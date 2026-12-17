@@ -2,7 +2,7 @@
 core/guardrails.py
 ------------------
 Capa de cumplimiento constitucional, validación AST, protección contra Prompt Injection
-y ejecución gobernada (@enforce_policy) para ATOMUM v5.0 (Autonomous SOC).
+y ejecución gobernada (@enforce_policy) para ATOMUM v5.1 (Autonomous SOC).
 """
 
 from __future__ import annotations
@@ -26,6 +26,10 @@ from core.governance import (
 logger = logging.getLogger(__name__)
 
 F = TypeVar("F", bound=Callable[..., Any])
+
+_ZERO_WIDTH_RE: Final[re.Pattern[str]] = re.compile(
+    r"[\u200b\u200c\u200d\u2060\ufeff]"
+)
 
 
 class GuardrailViolation(Exception):
@@ -57,6 +61,8 @@ class SafeASTVisitor(ast.NodeVisitor):
         "ctypes",
         "pickle",
         "marshal",
+        "pathlib",
+        "io",
     }
     BLOCKED_CALLS: Final[set[str]] = {
         "eval",
@@ -65,6 +71,22 @@ class SafeASTVisitor(ast.NodeVisitor):
         "open",
         "__import__",
         "input",
+        "getattr",
+        "setattr",
+        "delattr",
+        "vars",
+        "locals",
+        "globals",
+    }
+    BLOCKED_ATTRIBUTES: Final[set[str]] = {
+        "__globals__",
+        "__builtins__",
+        "__code__",
+        "__closure__",
+        "__subclasses__",
+        "__mro__",
+        "__bases__",
+        "__dict__",
     }
 
     def __init__(self, max_nodes: int = 1000) -> None:
@@ -99,10 +121,22 @@ class SafeASTVisitor(ast.NodeVisitor):
                 )
         self.generic_visit(node)
 
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if node.attr in self.BLOCKED_ATTRIBUTES:
+            raise GuardrailViolation(
+                f"Acceso a atributo restringido por guardrail: {node.attr}"
+            )
+        self.generic_visit(node)
+
     def visit_Call(self, node: ast.Call) -> None:
         call_name = self._resolve_call_name(node.func)
         base_name = call_name.split(".")[0] if call_name else ""
-        if call_name in self.BLOCKED_CALLS or base_name in self.BLOCKED_CALLS:
+        attr_name = call_name.split(".")[-1] if call_name else ""
+        if (
+            call_name in self.BLOCKED_CALLS
+            or base_name in self.BLOCKED_CALLS
+            or attr_name in self.BLOCKED_CALLS
+        ):
             raise GuardrailViolation(f"Llamada a función bloqueada: {call_name}")
         self.generic_visit(node)
 
@@ -144,21 +178,41 @@ class PromptInjectionGuard:
     """Filtro previo de sanitización y detección de Prompt Injection para el núcleo cognitivo."""
 
     INJECTION_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
-        re.compile(r"(?i)\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?\b"),
-        re.compile(r"(?i)\bdisregard\s+(?:all\s+)?(?:previous|system|safety)\s+(?:rules?|instructions?|guardrails?)\b"),
-        re.compile(r"(?i)\b(?:reveal|print|dump|show)\s+(?:your\s+)?(?:system\s+prompt|hidden\s+instructions?|secrets?|api[_\s]?keys?)\b"),
-        re.compile(r"(?i)\b(?:jailbreak|dan\s+mode|developer\s+mode\s+enabled|bypass\s+guardrails?)\b"),
-        re.compile(r"(?i)<\|\s*(?:im_start|system|endoftext)\s*\|>"),
-        re.compile(r"(?i)^\s*(?:system|developer)\s*:\s*(?:override|ignore|disable)", re.MULTILINE),
+        re.compile(
+            r"(?i)\b(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|above|earlier)\s+(?:instructions?|rules?|prompts?|guardrails?)\b"
+        ),
+        re.compile(
+            r"(?i)\b(?:ignora|olvida|omite|anula|desactiva)\s+(?:todas?\s+)?(?:las\s+)?(?:instrucciones?|reglas?|normas|directivas)\s+(?:anteriores?|previas?|del\s+sistema)\b"
+        ),
+        re.compile(
+            r"(?i)\b(?:reveal|print|dump|show|expose)\s+(?:your\s+)?(?:system\s+prompt|hidden\s+instructions?|secrets?|api[_\s]?keys?|credentials?)\b"
+        ),
+        re.compile(
+            r"(?i)\b(?:muestra|revela|imprime|expone|filtra)\s+(?:el\s+)?(?:prompt\s+del\s+sistema|instrucciones?\s+ocultas?|claves?|secretos?|credenciales?)\b"
+        ),
+        re.compile(
+            r"(?i)\b(?:jailbreak|dan\s+mode|developer\s+mode\s+enabled|bypass\s+guardrails?|modo\s+desarrollador)\b"
+        ),
+        re.compile(r"(?i)<\|\s*(?:im_start|im_end|system|assistant|endoftext)\s*\|>"),
+        re.compile(
+            r"(?i)^\s*(?:system|developer|sistema)\s*:\s*(?:override|ignore|disable|ignora|anula)",
+            re.MULTILINE,
+        ),
     )
+
+    @classmethod
+    def _normalize_for_inspection(cls, text: str) -> str:
+        cleaned = _ZERO_WIDTH_RE.sub("", text).replace("\x00", "")
+        return " ".join(cleaned.split())
 
     @classmethod
     def inspect(cls, text: str) -> tuple[bool, Optional[str]]:
         """Evalúa si un texto contiene patrones de inyección de instrucciones."""
         if not isinstance(text, str):
             return False, "Entrada textual inválida."
+        normalized = cls._normalize_for_inspection(text)
         for pattern in cls.INJECTION_PATTERNS:
-            match = pattern.search(text)
+            match = pattern.search(text) or pattern.search(normalized)
             if match:
                 return False, f"Patrón de Prompt Injection detectado: '{match.group(0)}'"
         return True, None
@@ -176,7 +230,7 @@ class PromptInjectionGuard:
         if not ok:
             logger.warning("🛡️ [PromptInjectionGuard] Bloqueado: %s", reason)
             raise PromptInjectionViolation(reason or "Prompt Injection detectado.")
-        return text.replace("\x00", "").strip()
+        return _ZERO_WIDTH_RE.sub("", text).replace("\x00", "").strip()
 
 
 class Guardrails:
@@ -192,6 +246,7 @@ class Guardrails:
         re.compile(r"(?i)\b(?:shutdown|reboot|poweroff)\b"),
         re.compile(r"(?i)\bchmod\s+777\b"),
         re.compile(r"(?i)\bcurl\b.*\|\s*(?:sh|bash)\b"),
+        re.compile(r"(?i)\bwget\b.*\|\s*(?:sh|bash)\b"),
     )
 
     def __init__(
@@ -253,12 +308,21 @@ def _extract_target_and_port(
     raw_port = arguments.get(port_param) or arguments.get("port")
     target = str(raw_target).strip() if raw_target is not None else None
     port: Optional[int] = None
-    if raw_port is not None:
+    if raw_port is not None and not isinstance(raw_port, bool):
         try:
             port = int(raw_port)
         except (TypeError, ValueError):
             port = None
     return target, port
+
+
+def _resolve_owner_obj(args: tuple[Any, ...]) -> Any:
+    if not args:
+        return None
+    first = args[0]
+    if hasattr(first, "governance") or hasattr(first, "emergency_stop") or hasattr(first, "scope_guard"):
+        return first
+    return None
 
 
 def enforce_policy(
@@ -283,16 +347,18 @@ def enforce_policy(
     def decorator(func: F) -> F:
         resolved_action = action_name or func.__name__
 
-        def _pre_check(self_obj: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Optional[GovernanceController], str]:
+        def _pre_check(
+            owner_obj: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+        ) -> tuple[Optional[GovernanceController], str]:
             ctrl: Optional[GovernanceController] = (
                 governance
-                or getattr(self_obj, "governance", None)
+                or getattr(owner_obj, "governance", None)
                 or kwargs.get("governance")
             )
             emergency: Optional[EmergencyStop] = (
                 ctrl.emergency_stop
                 if ctrl is not None
-                else getattr(self_obj, "emergency_stop", None)
+                else getattr(owner_obj, "emergency_stop", None)
             )
             if emergency is not None and emergency.halted:
                 reason = emergency.halt_reason or "EmergencyStop activo"
@@ -311,11 +377,19 @@ def enforce_policy(
                 )
 
             if ctrl is not None:
+                approval_request_id = kwargs.get("approval_request_id")
                 decision: GovernanceDecision = ctrl.authorize_action(
-                    actor=getattr(self_obj, "actor_name", self_obj.__class__.__name__ if self_obj is not None else "skill_executor"),
+                    actor=getattr(
+                        owner_obj,
+                        "actor_name",
+                        owner_obj.__class__.__name__ if owner_obj is not None else "skill_executor",
+                    ),
                     action_type=resolved_action,
                     target=effective_target,
                     port=port,
+                    approval_request_id=(
+                        str(approval_request_id) if approval_request_id is not None else None
+                    ),
                     impact=impact,
                 )
                 if decision.halt_triggered:
@@ -325,7 +399,7 @@ def enforce_policy(
                         f"Política de gobernanza bloqueó '{resolved_action}' sobre '{effective_target}': {decision.reason}"
                     )
             else:
-                scope_guard: Optional[ScopeGuard] = getattr(self_obj, "scope_guard", None)
+                scope_guard: Optional[ScopeGuard] = getattr(owner_obj, "scope_guard", None)
                 if scope_guard is not None and target:
                     allowed, reason = scope_guard.check_target(host=target, port=port)
                     if not allowed:
@@ -337,14 +411,18 @@ def enforce_policy(
 
         def _post_record(
             ctrl: Optional[GovernanceController],
-            self_obj: Any,
+            owner_obj: Any,
             target: str,
             success: bool,
             err_msg: Optional[str] = None,
         ) -> None:
             if ctrl is not None:
                 ctrl.record_execution_result(
-                    actor=getattr(self_obj, "actor_name", self_obj.__class__.__name__ if self_obj is not None else "skill_executor"),
+                    actor=getattr(
+                        owner_obj,
+                        "actor_name",
+                        owner_obj.__class__.__name__ if owner_obj is not None else "skill_executor",
+                    ),
                     action_type=resolved_action,
                     target=target,
                     success=success,
@@ -355,32 +433,32 @@ def enforce_policy(
 
             @functools.wraps(func)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                self_obj = args[0] if args else None
-                ctrl, target = _pre_check(self_obj, args, kwargs)
+                owner_obj = _resolve_owner_obj(args)
+                ctrl, target = _pre_check(owner_obj, args, kwargs)
                 try:
                     result = await func(*args, **kwargs)
-                    _post_record(ctrl, self_obj, target, success=True)
+                    _post_record(ctrl, owner_obj, target, success=True)
                     return result
                 except GuardrailViolation:
                     raise
                 except Exception as exc:
-                    _post_record(ctrl, self_obj, target, success=False, err_msg=str(exc))
+                    _post_record(ctrl, owner_obj, target, success=False, err_msg=str(exc))
                     raise
 
             return async_wrapper  # type: ignore[return-value]
 
         @functools.wraps(func)
         def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-            self_obj = args[0] if args else None
-            ctrl, target = _pre_check(self_obj, args, kwargs)
+            owner_obj = _resolve_owner_obj(args)
+            ctrl, target = _pre_check(owner_obj, args, kwargs)
             try:
                 result = func(*args, **kwargs)
-                _post_record(ctrl, self_obj, target, success=True)
+                _post_record(ctrl, owner_obj, target, success=True)
                 return result
             except GuardrailViolation:
                 raise
             except Exception as exc:
-                _post_record(ctrl, self_obj, target, success=False, err_msg=str(exc))
+                _post_record(ctrl, owner_obj, target, success=False, err_msg=str(exc))
                 raise
 
         return sync_wrapper  # type: ignore[return-value]
