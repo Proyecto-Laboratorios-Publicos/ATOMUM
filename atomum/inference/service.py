@@ -1,7 +1,7 @@
 """
 atomum/inference/service.py
 ---------------------------
-Servicio de inferencia v5.0 con sanitización previa contra Prompt Injection,
+Servicio de inferencia v5.1 con sanitización previa contra Prompt Injection,
 reintentos con exponential backoff, circuit breaker ligero y normalización de contrato.
 """
 
@@ -10,18 +10,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import threading
 import time
 from typing import Any, Dict, Optional
 
 from atomum.inference.gemini_client import GeminiInferenceClient
 from atomum.interfaces.inference import InferenceEngine
 from config.settings import settings
-
-try:
-    from core.guardrails import PromptInjectionGuard, PromptInjectionViolation
-except Exception:
-    PromptInjectionGuard = None  # type: ignore[assignment]
-    PromptInjectionViolation = ValueError  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -34,12 +29,22 @@ if not logger.handlers:
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
 
+try:
+    from core.guardrails import PromptInjectionGuard, PromptInjectionViolation
+except Exception as exc:  # pragma: no cover - fallback defensivo
+    logger.warning(
+        "No se pudo importar PromptInjectionGuard desde core.guardrails (%s); usando fallback.",
+        exc,
+    )
+    PromptInjectionGuard = None  # type: ignore[assignment]
+    PromptInjectionViolation = ValueError  # type: ignore[assignment]
+
 
 class InferenceService(InferenceEngine):
     """Servicio de inferencia que delega la ejecución al cliente subyacente.
 
     Normaliza el contrato de salida y añade resiliencia (backoff exponencial,
-    circuit breaker y guardia contra prompt injection) para ATOMUM v5.0.
+    circuit breaker y guardia contra prompt injection) para ATOMUM v5.1.
     """
 
     TRANSIENT_MARKERS: tuple[str, ...] = (
@@ -66,8 +71,8 @@ class InferenceService(InferenceEngine):
         enable_prompt_guard: bool = True,
     ) -> None:
         if client:
-            self.client = client
-        elif settings.GEMINI_API_KEY:
+            self.client: InferenceEngine | None = client
+        elif getattr(settings, "GEMINI_API_KEY", None):
             self.client = GeminiInferenceClient(
                 settings.GEMINI_API_KEY.get_secret_value()
             )
@@ -80,32 +85,39 @@ class InferenceService(InferenceEngine):
         self.circuit_cooldown_sec = max(5.0, circuit_cooldown_sec)
         self.enable_prompt_guard = enable_prompt_guard
 
+        self._lock = threading.Lock()
         self._consecutive_failures = 0
         self._circuit_opened_at: Optional[float] = None
 
     def _is_circuit_open(self) -> tuple[bool, float]:
-        if self._circuit_opened_at is None:
-            return False, 0.0
-        elapsed = time.monotonic() - self._circuit_opened_at
-        if elapsed >= self.circuit_cooldown_sec:
-            self._circuit_opened_at = None
-            self._consecutive_failures = 0
-            return False, 0.0
-        return True, round(self.circuit_cooldown_sec - elapsed, 1)
+        with self._lock:
+            if self._circuit_opened_at is None:
+                return False, 0.0
+            elapsed = time.monotonic() - self._circuit_opened_at
+            if elapsed >= self.circuit_cooldown_sec:
+                self._circuit_opened_at = None
+                self._consecutive_failures = 0
+                return False, 0.0
+            return True, round(self.circuit_cooldown_sec - elapsed, 1)
 
     def _record_success(self) -> None:
-        self._consecutive_failures = 0
-        self._circuit_opened_at = None
+        with self._lock:
+            self._consecutive_failures = 0
+            self._circuit_opened_at = None
 
     def _record_failure(self) -> None:
-        self._consecutive_failures += 1
-        if self._consecutive_failures >= self.circuit_breaker_threshold:
-            self._circuit_opened_at = time.monotonic()
-            logger.error(
-                "⚡ [InferenceService] Circuit breaker abierto tras %d fallos consecutivos (cooldown %.0fs).",
-                self._consecutive_failures,
-                self.circuit_cooldown_sec,
-            )
+        with self._lock:
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self.circuit_breaker_threshold:
+                self._circuit_opened_at = time.monotonic()
+                logger.error(
+                    "⚡ [InferenceService] Circuit breaker abierto tras %d fallos consecutivos (cooldown %.0fs).",
+                    self._consecutive_failures,
+                    self.circuit_cooldown_sec,
+                )
+
+    def _compute_backoff_delay(self, attempt: int) -> float:
+        return self.base_backoff_sec * (2 ** (attempt - 1)) + random.uniform(0.0, 0.25)
 
     @classmethod
     def _is_transient_error(cls, error_text: str) -> bool:
@@ -122,7 +134,7 @@ class InferenceService(InferenceEngine):
             if not isinstance(msg, dict):
                 sanitized.append(msg)
                 continue
-            role = str(msg.get("role", "")).lower()
+            role = str(msg.get("role", "")).strip().lower()
             content = msg.get("content")
             if role == "user" and isinstance(content, str):
                 clean_content = PromptInjectionGuard.sanitize_or_raise(content)
@@ -136,12 +148,14 @@ class InferenceService(InferenceEngine):
     def health_check(self) -> Dict[str, Any]:
         """Devuelve el estado operativo del servicio de inferencia para monitoreo/healthz."""
         circuit_open, remaining = self._is_circuit_open()
+        with self._lock:
+            failures = self._consecutive_failures
         return {
             "configured": self.client is not None,
-            "model": settings.MODEL_NAME,
+            "model": getattr(settings, "MODEL_NAME", None),
             "circuit_open": circuit_open,
             "circuit_retry_in_sec": remaining,
-            "consecutive_failures": self._consecutive_failures,
+            "consecutive_failures": failures,
         }
 
     async def run(self, model_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -150,15 +164,15 @@ class InferenceService(InferenceEngine):
         Fuerza globalmente el uso del modelo activo, aplica guardia contra prompt injection
         y reintenta fallos transitorios con exponential backoff.
         """
-        active_model = settings.MODEL_NAME
+        active_model = getattr(settings, "MODEL_NAME", None) or model_id
 
-        if not payload:
+        if not isinstance(payload, dict) or not payload:
             error_msg = "El payload está vacío."
             logger.error(error_msg)
             return {"status": "error", "error_message": error_msg}
 
         messages = payload.get("messages", [])
-        if not messages:
+        if not isinstance(messages, list) or not messages:
             error_msg = "El payload no contiene mensajes para procesar."
             logger.error(error_msg)
             return {"status": "error", "error_message": error_msg}
@@ -240,7 +254,7 @@ class InferenceService(InferenceEngine):
                 err_msg = str(result.get("error_message") or result.get("error") or "")
                 last_error = result
                 if attempt < self.max_retries and self._is_transient_error(err_msg):
-                    delay = self.base_backoff_sec * (2 ** (attempt - 1)) + random.uniform(0.0, 0.25)
+                    delay = self._compute_backoff_delay(attempt)
                     logger.warning(
                         "⚠️ [InferenceService] Fallo transitorio (intento %d/%d): %s. Reintentando en %.2fs...",
                         attempt,
@@ -267,7 +281,7 @@ class InferenceService(InferenceEngine):
                     "error_message": err_msg,
                 }
                 if attempt < self.max_retries:
-                    delay = self.base_backoff_sec * (2 ** (attempt - 1)) + random.uniform(0.0, 0.25)
+                    delay = self._compute_backoff_delay(attempt)
                     logger.warning(
                         "⚠️ [InferenceService] %s (intento %d/%d). Reintentando en %.2fs...",
                         err_type,
@@ -289,7 +303,7 @@ class InferenceService(InferenceEngine):
                     "error_message": err_msg,
                 }
                 if attempt < self.max_retries and self._is_transient_error(err_msg):
-                    delay = self.base_backoff_sec * (2 ** (attempt - 1)) + random.uniform(0.0, 0.25)
+                    delay = self._compute_backoff_delay(attempt)
                     await asyncio.sleep(delay)
                     continue
                 logger.exception("Error interno del motor de inferencia.")
@@ -302,7 +316,8 @@ class InferenceService(InferenceEngine):
                 return {
                     "status": "error",
                     "error_type": "unexpected_error",
-                    "error_message": str(exc) or "Ocurrió un error inesperado al procesar la inferencia.",
+                    "error_message": str(exc)
+                    or "Ocurrió un error inesperado al procesar la inferencia.",
                 }
 
         self._record_failure()
