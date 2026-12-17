@@ -3,8 +3,8 @@ memory/context_manager.py
 -------------------------
 Administrador de contexto y telemetría de eventos v5.1 para ATOMUM.
 Soporta ejecución dual (síncrona para autonomous_loop/CLI y asíncrona para Streamlit/Async),
-Upstash Redis REST, PostgreSQL cloud con SSL/reintentos, eliminación selectiva de eventos
-y buffer local de respaldo.
+Upstash Redis REST, PostgreSQL cloud con SSL/reintentos, edición y eliminación selectiva
+de eventos, y buffer local de respaldo.
 """
 
 from __future__ import annotations
@@ -415,6 +415,104 @@ class ContextManager:
 
         # 3. Tercera fuente: Buffer local
         return list(self._local_events)[-safe_limit:]
+
+    def update_event_details(
+        self,
+        *,
+        event_id: Any = None,
+        new_details: str,
+        fingerprint: Optional[str] = None,
+    ) -> bool:
+        """Actualiza el texto de un evento puntual en PostgreSQL, Redis y buffer local."""
+        clean_details = _sanitize_details(new_details, max_chars=self.max_details_chars)
+        if not clean_details:
+            return False
+
+        target_db_id: Optional[int] = None
+        target_fp: str = str(fingerprint or "").strip()
+
+        if isinstance(event_id, int) and not isinstance(event_id, bool):
+            target_db_id = event_id
+        elif event_id is not None:
+            raw_s = str(event_id).strip()
+            if raw_s.isdigit():
+                target_db_id = int(raw_s)
+            elif raw_s.startswith("local:"):
+                target_fp = target_fp or raw_s.removeprefix("local:").strip()
+            elif raw_s and not target_fp:
+                target_fp = raw_s
+
+        updated_pg = False
+        if target_db_id is not None and self._ensure_db_ready():
+            conn = None
+            cur = None
+            try:
+                conn = self._get_db_connection()
+                cur = conn.cursor()
+                cur.execute(
+                    "UPDATE system_events SET details = %s WHERE id = %s;",
+                    (clean_details, target_db_id),
+                )
+                updated_pg = bool((cur.rowcount or 0) > 0)
+                conn.commit()
+            except Exception as exc:
+                if conn:
+                    conn.rollback()
+                self._db_available = False
+                logger.warning("No se pudo actualizar evento en PostgreSQL: %s", exc)
+            finally:
+                if cur:
+                    cur.close()
+                if conn:
+                    conn.close()
+
+        def _matches_target(ev: Dict[str, Any]) -> bool:
+            ev_db_id = ev.get("db_id")
+            if target_db_id is not None and isinstance(ev_db_id, int) and ev_db_id == target_db_id:
+                return True
+            ev_fp = str(ev.get("fingerprint") or "").strip()
+            if target_fp and ev_fp == target_fp:
+                return True
+            return False
+
+        updated_local = False
+        for idx, ev in enumerate(self._local_events):
+            if _matches_target(ev):
+                ts_iso = str(ev.get("timestamp") or datetime.now(timezone.utc).isoformat())
+                ev_type = str(ev.get("type") or "EVENT")
+                new_fp = _build_event_fingerprint(ts_iso, ev_type, clean_details)
+                self._local_events[idx] = {
+                    **ev,
+                    "details": clean_details,
+                    "fingerprint": new_fp,
+                    "id": ev.get("db_id") if ev.get("db_id") is not None else f"local:{new_fp}",
+                }
+                updated_local = True
+
+        current_events = self.get_recent_events(limit=self.MAX_CACHED_EVENTS)
+        updated_redis_list = False
+        rebuilt: List[Dict[str, Any]] = []
+        for ev in current_events:
+            if _matches_target(ev):
+                ts_iso = str(ev.get("timestamp") or datetime.now(timezone.utc).isoformat())
+                ev_type = str(ev.get("type") or "EVENT")
+                new_fp = _build_event_fingerprint(ts_iso, ev_type, clean_details)
+                rebuilt.append(
+                    {
+                        **ev,
+                        "details": clean_details,
+                        "fingerprint": new_fp,
+                        "id": ev.get("db_id") if ev.get("db_id") is not None else f"local:{new_fp}",
+                    }
+                )
+                updated_redis_list = True
+            else:
+                rebuilt.append(ev)
+
+        if updated_redis_list:
+            self._sync_redis_from_events(rebuilt)
+
+        return updated_pg or updated_local or updated_redis_list
 
     def delete_selected_events(
         self,
