@@ -147,7 +147,7 @@ def test_cpe_ttl_cache_and_cbom_hash() -> None:
     assert len(first) == 1
     assert first[0].cves == ["CVE-2023-44487"]
     assert len(second) == 1
-    assert second[0].cpe == first[0].cpe
+    assert second[0].cpe_uri == first[0].cpe_uri
 
     asset = CBOMAnalyzer().inspect_crypto_observation(
         target="api.atomum.local",
