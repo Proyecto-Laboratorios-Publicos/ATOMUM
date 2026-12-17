@@ -29,6 +29,7 @@ __all__ = [
 
 # Técnicas MITRE ATT&CK que implican mutación crítica de estado o bloqueo activo
 HIGH_IMPACT_TECHNIQUES: set[str] = {
+    "T1003",  # OS Credential Dumping
     MitreTechnique.EXPLOIT_PUBLIC_FACING_APPLICATION.id,  # T1190
     MitreTechnique.VALID_ACCOUNTS.id,  # T1078
     MitreTechnique.ACCOUNT_MANIPULATION.id,  # T1098
@@ -85,6 +86,7 @@ _CRYPTO_ACTIONS: Dict[str, str] = {
 }
 
 _MITIGATION_ACTIONS: Dict[str, str] = {
+    "T1003": "Isolate Endpoint and Revoke Credentials",
     "T1046": "Restrict Exposed Service Port and Enforce Firewall ACL",
     "T1082": "Harden Host Metadata Exposure and Audit Discovery Signals",
     "T1012": "Restrict Sensitive Registry Query Access and Monitor Changes",
