@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import Any
 
 from security.mitre.tactics import MitreTactic
 from security.mitre.techniques import MitreTechnique
+
+__all__ = ["MitreMapping"]
 
 
 class MitreMapping:
@@ -47,19 +50,34 @@ class MitreMapping:
         }
 
     @staticmethod
-    def _normalize_id(item_id: str | None) -> str:
-        if not isinstance(item_id, str):
+    def _normalize_id(item: str | MitreTactic | MitreTechnique | None) -> str:
+        if item is None:
             return ""
-        return item_id.strip().upper()
+        if isinstance(item, (MitreTactic, MitreTechnique)):
+            return item.id.strip().upper()
+        if not isinstance(item, str):
+            return ""
+        return item.strip().upper()
 
-    def get_techniques(self, tactic_id: str) -> list[str]:
+    def _resolve_tactic_key(self, tactic: str | MitreTactic | None) -> str:
+        if isinstance(tactic, MitreTactic):
+            return tactic.id.strip().upper()
+        normalized = self._normalize_id(tactic)
+        if not normalized:
+            return ""
+        if normalized in self.mappings:
+            return normalized
+        tactic_enum = MitreTactic.from_id(normalized) or MitreTactic.from_name(normalized)
+        return tactic_enum.id.strip().upper() if tactic_enum is not None else normalized
+
+    def get_techniques(self, tactic_id: str | MitreTactic) -> list[str]:
         """Obtiene una copia de las técnicas mapeadas a una táctica específica."""
-        normalized_tactic = self._normalize_id(tactic_id)
-        if not normalized_tactic:
+        resolved_tactic = self._resolve_tactic_key(tactic_id)
+        if not resolved_tactic:
             return []
-        return list(self.mappings.get(normalized_tactic, []))
+        return list(self.mappings.get(resolved_tactic, []))
 
-    def get_technique_objects(self, tactic_id: str) -> list[MitreTechnique]:
+    def get_technique_objects(self, tactic_id: str | MitreTactic) -> list[MitreTechnique]:
         """Resuelve las técnicas mapeadas a una táctica como instancias de MitreTechnique."""
         resolved: list[MitreTechnique] = []
         for tech_id in self.get_techniques(tactic_id):
@@ -68,15 +86,19 @@ class MitreMapping:
                 resolved.append(tech)
         return resolved
 
-    def map_tactic_to_technique(self, tactic_id: str, technique_id: str) -> bool:
+    def map_tactic_to_technique(
+        self,
+        tactic_id: str | MitreTactic,
+        technique_id: str | MitreTechnique,
+    ) -> bool:
         """Verifica si una técnica pertenece a una táctica dada."""
-        normalized_tactic = self._normalize_id(tactic_id)
+        resolved_tactic = self._resolve_tactic_key(tactic_id)
         normalized_technique = self._normalize_id(technique_id)
-        if not normalized_tactic or not normalized_technique:
+        if not resolved_tactic or not normalized_technique:
             return False
-        return normalized_technique in self.mappings.get(normalized_tactic, [])
+        return normalized_technique in self.mappings.get(resolved_tactic, [])
 
-    def get_tactics_for_technique(self, technique_id: str) -> list[str]:
+    def get_tactics_for_technique(self, technique_id: str | MitreTechnique) -> list[str]:
         """Devuelve los IDs de tácticas que incluyen una técnica dada."""
         normalized_technique = self._normalize_id(technique_id)
         if not normalized_technique:
@@ -87,24 +109,49 @@ class MitreMapping:
             if normalized_technique in techniques
         ]
 
-    def add_mapping(self, tactic_id: str, technique_ids: Iterable[str]) -> None:
+    def add_mapping(
+        self,
+        tactic_id: str | MitreTactic,
+        technique_ids: Iterable[str | MitreTechnique],
+    ) -> None:
         """Agrega o amplía relaciones táctica-técnica en memoria sin duplicados."""
-        normalized_tactic = self._normalize_id(tactic_id)
-        if not normalized_tactic:
+        resolved_tactic = self._resolve_tactic_key(tactic_id)
+        if not resolved_tactic or not isinstance(technique_ids, Iterable):
             return
 
-        current = self.mappings.setdefault(normalized_tactic, [])
+        current = self.mappings.setdefault(resolved_tactic, [])
         for raw_id in technique_ids:
             normalized_technique = self._normalize_id(raw_id)
             if normalized_technique and normalized_technique not in current:
                 current.append(normalized_technique)
 
-    def remove_mapping(self, tactic_id: str, technique_id: str) -> bool:
+    def remove_mapping(
+        self,
+        tactic_id: str | MitreTactic,
+        technique_id: str | MitreTechnique,
+    ) -> bool:
         """Elimina una técnica específica de una táctica si existe."""
-        normalized_tactic = self._normalize_id(tactic_id)
+        resolved_tactic = self._resolve_tactic_key(tactic_id)
         normalized_technique = self._normalize_id(technique_id)
-        current = self.mappings.get(normalized_tactic)
+        current = self.mappings.get(resolved_tactic)
         if not current or normalized_technique not in current:
             return False
         current.remove(normalized_technique)
         return True
+
+    def all_tactics(self) -> list[str]:
+        """Devuelve la lista ordenada de IDs de tácticas registradas."""
+        return list(self.mappings.keys())
+
+    def all_techniques(self) -> list[str]:
+        """Devuelve todas las técnicas únicas mapeadas preservando orden."""
+        seen: list[str] = []
+        for techs in self.mappings.values():
+            for tech_id in techs:
+                if tech_id not in seen:
+                    seen.append(tech_id)
+        return seen
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa el mapa táctica -> técnicas a un diccionario copiado."""
+        return {tactic_id: list(techs) for tactic_id, techs in self.mappings.items()}
