@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from enum import Enum
+from typing import Any
+
+__all__ = ["MitreTechnique"]
 
 
 class MitreTechnique(Enum):
@@ -64,29 +67,73 @@ class MitreTechnique(Enum):
         return self.technique_id
 
     @classmethod
-    def from_id(cls, technique_id: str) -> MitreTechnique | None:
+    def from_id(cls, technique_id: str | None) -> MitreTechnique | None:
+        if not isinstance(technique_id, str):
+            return None
         normalized = technique_id.strip().upper()
+        if not normalized:
+            return None
         for member in cls:
-            if member.technique_id == normalized:
+            if member.technique_id.upper() == normalized:
                 return member
         return None
 
     @classmethod
-    def from_name(cls, name: str) -> MitreTechnique | None:
+    def from_name(cls, name: str | None) -> MitreTechnique | None:
+        if not isinstance(name, str):
+            return None
         normalized = name.strip().lower()
+        if not normalized:
+            return None
         for member in cls:
             if member.value.lower() == normalized or member.name.lower() == normalized:
                 return member
         return None
 
     @classmethod
-    def for_tactic(cls, tactic: str) -> list[MitreTechnique]:
+    def for_tactic(cls, tactic: str | None) -> list[MitreTechnique]:
+        if not isinstance(tactic, str):
+            return []
         target = tactic.strip().lower()
+        if not target:
+            return []
         return [member for member in cls if member.tactic.lower() == target]
+
+    @classmethod
+    def search(cls, query: str | None) -> list[MitreTechnique]:
+        if not isinstance(query, str):
+            return []
+        q = query.strip().lower()
+        if not q:
+            return []
+        return [
+            member
+            for member in cls
+            if q in member.technique_id.lower()
+            or q in member.value.lower()
+            or q in member.name.lower()
+            or q in member.tactic.lower()
+        ]
 
     @classmethod
     def all_ids(cls) -> list[str]:
         return [member.technique_id for member in cls]
+
+    @classmethod
+    def all_tactics(cls) -> list[str]:
+        tactics: list[str] = []
+        for member in cls:
+            if member.tactic not in tactics:
+                tactics.append(member.tactic)
+        return tactics
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enum_name": self.name,
+            "id": self.technique_id,
+            "name": self.value,
+            "tactic": self.tactic,
+        }
 
     def __str__(self) -> str:
         return f"{self.value} ({self.technique_id})"
