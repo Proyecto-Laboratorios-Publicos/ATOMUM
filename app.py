@@ -86,33 +86,37 @@ def load_atomum_modular_core() -> Tuple[Any, Any, Any, Any, str]:
     return inference_engine, context_svc, planner, auto_runner, mode
 
 
-# Importación robusta del escáner de puertos
+# Importación robusta del escáner de puertos (sin invocar st.* antes de set_page_config)
 scanner_available = False
+scanner_import_error: Optional[BaseException] = None
 render_port_scanner_tab = None
 try:
     from security.port_scanner.ui import render_port_scanner_tab
-    scanner_available = True
-except Exception:
+
+    scanner_available = callable(render_port_scanner_tab)
+except BaseException as exc:
     scanner_available = False
+    scanner_import_error = exc
 
 # Importación robusta del flujo protegido de PRs (Human-in-the-Loop + AST)
 pr_guard_ui_available = False
+pr_guard_import_error: Optional[BaseException] = None
 render_protected_pr_section = None
-GitHubPRClient = None
 try:
     from autonomous_loop.pr_ui_helper import render_protected_pr_section
-    pr_guard_ui_available = True
-except Exception as e:
-    pr_guard_ui_available = False
-    st.error(f"Error importando pr_ui_helper: {e}")
-    st.exception(e)
 
+    pr_guard_ui_available = callable(render_protected_pr_section)
+except BaseException as exc:
+    pr_guard_ui_available = False
+    pr_guard_import_error = exc
+
+gh_client_import_error: Optional[BaseException] = None
+GitHubPRClient = None
 try:
     from autonomous_loop.github_pr_client import GitHubPRClient
-except Exception as e:
+except BaseException as exc:
     GitHubPRClient = None
-    st.error(f"Error importando github_pr_client: {e}")
-    st.exception(e)
+    gh_client_import_error = exc
 
 
 # -----------------------------------------------------------------
@@ -172,23 +176,10 @@ def inject_css(css: str) -> None:
 
 def run_async(coro):
     """Ejecuta corrutinas del núcleo modular dentro de Streamlit de forma segura."""
-    try:
-        loop = asyncio.get_event_loop()
-    except RuntimeError:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-
-    if loop.is_running():
-        new_loop = asyncio.new_event_loop()
-        try:
-            return new_loop.run_until_complete(coro)
-        finally:
-            new_loop.close()
-
-    return loop.run_until_complete(coro)
+    return asyncio.run(coro)
 
 
-# Configuración de la página
+# Configuración de la página (siempre antes de cualquier renderizado Streamlit)
 st.set_page_config(
     page_title="ATOMUM - Centro de Control Autónomo",
     page_icon="🤖",
@@ -314,6 +305,11 @@ with tab_ops:
 # PESTAÑA 2: Laboratorio de Auto-Mejora & Workers Remotos
 # -----------------------------------------------------------------
 with tab_self_improve:
+    if pr_guard_import_error is not None:
+        st.error(f"Error importando pr_ui_helper: {pr_guard_import_error}")
+    if gh_client_import_error is not None:
+        st.error(f"Error importando github_pr_client: {gh_client_import_error}")
+
     gh_token_val = (
         settings.GH_TOKEN.get_secret_value()
         if getattr(settings, "GH_TOKEN", None)
@@ -506,6 +502,10 @@ with tab_scanner:
         render_port_scanner_tab()
     else:
         st.error("❌ El módulo visual del escáner de puertos no pudo inicializarse.")
+        if scanner_import_error is not None:
+            st.caption(
+                f"Detalle de importación: `{type(scanner_import_error).__name__}: {scanner_import_error}`"
+            )
         st.info("💡 Consejo: Asegurate de que los archivos `utils.py`, `core.py` y `ui.py` estén subidos dentro de la carpeta `security/port_scanner/` en GitHub.")
 
 st.markdown("---")
