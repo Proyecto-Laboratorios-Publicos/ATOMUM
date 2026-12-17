@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import patch
 
+import pytest
+
 from security.port_scanner.detector import (
     HardenedPortDetector,
     PortState,
@@ -32,79 +34,102 @@ class _DummyWriter:
         return None
 
 
+@pytest.fixture
+def default_detector() -> HardenedPortDetector:
+    """Provee un HardenedPortDetector sin retardo artificial entre sondas."""
+    return HardenedPortDetector(per_probe_delay=0.0)
+
+
 class TestHardenedPortDetector:
     def test_sanitize_banner_cleans_control_chars_and_truncates(self) -> None:
         raw = "SSH-2.0-OpenSSH_9.6\x00\x07\r\n   Ubuntu-3ubuntu0.6   "
         assert _sanitize_banner(raw) == "SSH-2.0-OpenSSH_9.6 Ubuntu-3ubuntu0.6"
         assert len(_sanitize_banner("X" * 300, max_len=100)) == 100
 
-    def test_confirmed_open_with_banner_sets_evidence_confirmed(self) -> None:
+    @pytest.mark.asyncio
+    async def test_confirmed_open_with_banner_sets_evidence_confirmed(
+        self,
+        default_detector: HardenedPortDetector,
+    ) -> None:
         reader = _DummyReader(b"SSH-2.0-OpenSSH_9.6\r\n")
         writer = _DummyWriter()
 
-        async def _fake_open_connection(host: str, port: int):
+        async def _fake_open_connection(host: str, port: int) -> tuple[_DummyReader, _DummyWriter]:
             return reader, writer
 
-        detector = HardenedPortDetector(per_probe_delay=0.0)
         with patch("asyncio.open_connection", side_effect=_fake_open_connection):
-            result = asyncio.run(detector.probe_port("127.0.0.1", 22))
+            result = await default_detector.probe_port("127.0.0.1", 22)
 
         assert result.state == PortState.CONFIRMED_OPEN
         assert result.banner == "SSH-2.0-OpenSSH_9.6"
         assert result.evidence_confirmed is True
         assert writer.closed is True
 
-    def test_confirmed_open_without_banner_on_non_web_port_marks_unconfirmed_evidence(self) -> None:
+    @pytest.mark.asyncio
+    async def test_confirmed_open_without_banner_on_non_web_port_marks_unconfirmed_evidence(
+        self,
+    ) -> None:
         reader = _DummyReader(b"")
         writer = _DummyWriter()
 
-        async def _fake_open_connection(host: str, port: int):
+        async def _fake_open_connection(host: str, port: int) -> tuple[_DummyReader, _DummyWriter]:
             return reader, writer
 
         detector = HardenedPortDetector(per_probe_delay=0.0, enable_active_probe=False)
         with patch("asyncio.open_connection", side_effect=_fake_open_connection):
-            result = asyncio.run(detector.probe_port("127.0.0.1", 9999))
+            result = await detector.probe_port("127.0.0.1", 9999)
 
         assert result.state == PortState.CONFIRMED_OPEN
         assert result.banner is None
         assert result.evidence_confirmed is False
         assert writer.closed is True
 
-    def test_closed_on_connection_refused(self) -> None:
-        async def _refused(host: str, port: int):
+    @pytest.mark.asyncio
+    async def test_closed_on_connection_refused(
+        self,
+        default_detector: HardenedPortDetector,
+    ) -> None:
+        async def _refused(host: str, port: int) -> tuple[_DummyReader, _DummyWriter]:
             raise ConnectionRefusedError("Connection refused")
 
-        detector = HardenedPortDetector(per_probe_delay=0.0)
         with patch("asyncio.open_connection", side_effect=_refused):
-            result = asyncio.run(detector.probe_port("127.0.0.1", 22))
+            result = await default_detector.probe_port("127.0.0.1", 22)
 
         assert result.state == PortState.CLOSED
         assert result.evidence_confirmed is True
 
-    def test_filtered_or_ambiguous_on_timeout_and_oserror(self) -> None:
+    @pytest.mark.asyncio
+    async def test_filtered_or_ambiguous_on_timeout_and_oserror(self) -> None:
         hanging_reader = _DummyReader(hang=True)
         hanging_writer = _DummyWriter()
 
-        async def _slow_open(host: str, port: int):
+        async def _slow_open(host: str, port: int) -> tuple[_DummyReader, _DummyWriter]:
             return hanging_reader, hanging_writer
 
-        detector = HardenedPortDetector(timeout=0.05, banner_timeout=0.05, per_probe_delay=0.0)
+        detector = HardenedPortDetector(
+            timeout=0.05,
+            banner_timeout=0.05,
+            per_probe_delay=0.0,
+        )
         with patch("asyncio.open_connection", side_effect=_slow_open):
-            res_timeout = asyncio.run(detector.probe_port("127.0.0.1", 8080))
+            res_timeout = await detector.probe_port("127.0.0.1", 8080)
+        assert res_timeout.port == 8080
         assert res_timeout.state == PortState.FILTERED_OR_AMBIGUOUS
         assert res_timeout.evidence_confirmed is False
         assert hanging_writer.closed is True
 
-        async def _os_err(host: str, port: int):
+        async def _os_err(host: str, port: int) -> tuple[_DummyReader, _DummyWriter]:
             raise OSError("No route to host")
 
         with patch("asyncio.open_connection", side_effect=_os_err):
-            res_oserr = asyncio.run(detector.probe_port("127.0.0.1", 8081))
+            res_oserr = await detector.probe_port("127.0.0.1", 8081)
+        assert res_oserr.port == 8081
         assert res_oserr.state == PortState.FILTERED_OR_AMBIGUOUS
         assert res_oserr.evidence_confirmed is False
 
-    def test_scan_ports_detects_edge_or_cdn_anomaly_on_mass_no_banner_opens(self) -> None:
-        async def _open_no_banner(host: str, port: int):
+    @pytest.mark.asyncio
+    async def test_scan_ports_detects_edge_or_cdn_anomaly_on_mass_no_banner_opens(self) -> None:
+        async def _open_no_banner(host: str, port: int) -> tuple[_DummyReader, _DummyWriter]:
             return _DummyReader(b""), _DummyWriter()
 
         detector = HardenedPortDetector(
@@ -113,8 +138,9 @@ class TestHardenedPortDetector:
             enable_active_probe=False,
         )
         with patch("asyncio.open_connection", side_effect=_open_no_banner):
-            summary = asyncio.run(
-                detector.scan_ports("edge.target.local", [9001, 9001, 9002, 9003])
+            summary = await detector.scan_ports(
+                "edge.target.local",
+                [9001, 9001, 9002, 9003],
             )
 
         assert [r.port for r in summary.confirmed_open] == [9001, 9002, 9003]
@@ -125,13 +151,15 @@ class TestHardenedPortDetector:
         assert isinstance(summary.anomaly_reason, str)
         assert "3" in summary.anomaly_reason
 
-    def test_attach_cbom_metadata_populates_extra_cbom(self) -> None:
-        detector = HardenedPortDetector(per_probe_delay=0.0)
+    def test_attach_cbom_metadata_populates_extra_cbom(
+        self,
+        default_detector: HardenedPortDetector,
+    ) -> None:
         meta: dict[str, object] = {
             "tls_version": "TLSv1.0",
             "cipher_suite": "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
         }
-        detector._attach_cbom_metadata("198.51.100.20", 443, meta)
+        default_detector._attach_cbom_metadata("198.51.100.20", 443, meta)
 
         assert "cbom" in meta
         cbom_payload = meta["cbom"]
@@ -143,5 +171,5 @@ class TestHardenedPortDetector:
         assert any(flag.startswith("DEPRECATED_CIPHER_TOKEN:") for flag in flags)
 
         empty_meta: dict[str, object] = {}
-        detector._attach_cbom_metadata("198.51.100.20", 80, empty_meta)
+        default_detector._attach_cbom_metadata("198.51.100.20", 80, empty_meta)
         assert "cbom" not in empty_meta
