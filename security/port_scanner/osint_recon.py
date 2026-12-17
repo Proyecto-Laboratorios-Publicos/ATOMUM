@@ -28,16 +28,38 @@ __all__ = [
 _DOMAIN_RE = re.compile(r"^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$")
 
 
-def _extract_root_domain(target: str) -> str | None:
-    """Devuelve el nombre de dominio si el objetivo no es una IP literal."""
+def _extract_host_or_ip(target: str) -> str:
+    """Limpia esquemas, rutas y puertos para obtener un host o dirección IP."""
     if not isinstance(target, str):
-        return None
-    cleaned = target.strip().lower()
+        return ""
+    cleaned = target.strip()
     if not cleaned:
-        return None
+        return ""
+
+    if "://" in cleaned:
+        parsed = url_parse.urlparse(cleaned)
+        if parsed.hostname:
+            cleaned = parsed.hostname.strip()
 
     if cleaned.startswith("[") and "]" in cleaned:
-        cleaned = cleaned[1 : cleaned.index("]")]
+        cleaned = cleaned[1 : cleaned.index("]")].strip()
+
+    if "/" in cleaned:
+        cleaned = cleaned.split("/", 1)[0].strip()
+
+    if cleaned.count(":") == 1 and not cleaned.endswith(":"):
+        host_part, port_part = cleaned.rsplit(":", 1)
+        if port_part.isdigit():
+            cleaned = host_part.strip()
+
+    return cleaned.rstrip(".").lower()
+
+
+def _extract_root_domain(target: str) -> str | None:
+    """Devuelve el nombre de dominio si el objetivo no es una IP literal."""
+    cleaned = _extract_host_or_ip(target)
+    if not cleaned:
+        return None
 
     try:
         ipaddress.ip_address(cleaned)
@@ -56,7 +78,6 @@ def _extract_root_domain(target: str) -> str | None:
     except OSError:
         pass
 
-    cleaned = cleaned.split("/")[0].split(":")[0].rstrip(".")
     return cleaned if _DOMAIN_RE.match(cleaned) else None
 
 
@@ -187,7 +208,10 @@ def _query_crtsh_sync(
     try:
         with url_request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read(262144).decode("utf-8", errors="replace")
-        entries = json.loads(raw) if raw.strip().startswith("[") else []
+        trimmed = raw.strip()
+        if not trimmed.startswith("["):
+            raise ValueError("Respuesta no-JSON de crt.sh")
+        entries = json.loads(trimmed)
         for entry in entries[:limit]:
             if not isinstance(entry, dict):
                 continue
@@ -214,18 +238,19 @@ def _query_crtsh_sync(
 def _resolve_effective_spf(
     domain: str, txt_records: list[str], timeout: float = 3.0
 ) -> str | None:
-    """Encuentra el registro SPF efectivo, siguiendo redirect= si existe."""
+    """Encuentra el registro SPF efectivo, siguiendo redirect= si existe y evita ciclos directos."""
     spf_entries = [t for t in txt_records if "v=spf1" in t.lower()]
     if not spf_entries:
         return None
     primary = spf_entries[0]
     redirect_match = re.search(r"\bredirect=([^\s]+)", primary, flags=re.IGNORECASE)
     if redirect_match:
-        target_spf_domain = redirect_match.group(1).strip().rstrip(".")
-        redirected_txts = _query_dns_over_https_sync(target_spf_domain, "TXT", timeout=timeout)
-        for r_txt in redirected_txts:
-            if "v=spf1" in r_txt.lower():
-                return r_txt
+        target_spf_domain = redirect_match.group(1).strip().rstrip(".").lower()
+        if target_spf_domain and target_spf_domain != domain.lower():
+            redirected_txts = _query_dns_over_https_sync(target_spf_domain, "TXT", timeout=timeout)
+            for r_txt in redirected_txts:
+                if "v=spf1" in r_txt.lower():
+                    return r_txt
     return primary
 
 
@@ -256,15 +281,20 @@ def _compute_osint_mitre_and_score(res: OSINTReconResult) -> None:
     res.exposure_score = round(min(100.0, score), 1)
 
 
-def _collect_osint_sync(target: str, timeout: float = 5.0) -> OSINTReconResult:
+def _collect_osint_sync(
+    target: str,
+    timeout: float = 5.0,
+    compute_score: bool = True,
+) -> OSINTReconResult:
+    lookup_host = _extract_host_or_ip(target) or target.strip()
     res = OSINTReconResult(target=target, domain=_extract_root_domain(target))
 
     try:
-        addr_info = socket.getaddrinfo(target, None)
+        addr_info = socket.getaddrinfo(lookup_host, None)
         v4: list[str] = []
         v6: list[str] = []
         for item in addr_info:
-            ip_str = item[4][0]
+            ip_str = str(item[4][0])
             if "%" in ip_str:
                 ip_str = ip_str.split("%", 1)[0]
             if ":" in ip_str:
@@ -279,7 +309,8 @@ def _collect_osint_sync(target: str, timeout: float = 5.0) -> OSINTReconResult:
         res.errors.append(f"Error resolviendo dirección del objetivo: {exc}")
 
     if not res.domain:
-        _compute_osint_mitre_and_score(res)
+        if compute_score:
+            _compute_osint_mitre_and_score(res)
         return res
 
     for rtype in ("MX", "NS", "TXT", "CAA"):
@@ -315,7 +346,8 @@ def _collect_osint_sync(target: str, timeout: float = 5.0) -> OSINTReconResult:
             "Sin registros CAA para restringir autoridades certificadoras (CAs)"
         )
 
-    _compute_osint_mitre_and_score(res)
+    if compute_score:
+        _compute_osint_mitre_and_score(res)
     return res
 
 
@@ -327,16 +359,14 @@ class PassiveOSINTRecon:
         self.include_ct = bool(include_ct)
 
     async def collect(self, target: str) -> OSINTReconResult:
-        loop = asyncio.get_running_loop()
-        base = await loop.run_in_executor(
-            None,
+        base = await asyncio.to_thread(
             _collect_osint_sync,
             target,
             self.timeout,
+            False,
         )
         if self.include_ct and base.domain:
-            subs, issuers, ct_err = await loop.run_in_executor(
-                None,
+            subs, issuers, ct_err = await asyncio.to_thread(
                 _query_crtsh_sync,
                 base.domain,
                 max(self.timeout, 6.0),
@@ -345,5 +375,5 @@ class PassiveOSINTRecon:
             base.subdomains = subs
             base.recent_issuers = issuers
             base.ct_error = ct_err
-            _compute_osint_mitre_and_score(base)
+        _compute_osint_mitre_and_score(base)
         return base
