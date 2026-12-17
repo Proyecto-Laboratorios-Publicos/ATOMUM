@@ -36,7 +36,7 @@ HIGH_IMPACT_TECHNIQUES: set[str] = {
     MitreTechnique.BOOT_OR_LOGON_AUTORUN_EXECUTION.id,  # T1547
     MitreTechnique.EXPLOITATION_FOR_PRIVILEGE_ESCALATION.id,  # T1068
     MitreTechnique.IMPAIR_DEFENSES.id,  # T1562
-    MitreTechnique.ADVERSARY_IN_the_MIDDLE.id if hasattr(MitreTechnique, "ADVERSARY_IN_the_MIDDLE") else MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id,  # T1557
+    MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id,  # T1557
     "T1600",  # Weaken Encryption (Protocolos obsoletos / Cifrados débiles)
 }
 
@@ -202,7 +202,7 @@ class MitigationEngine:
         lowered = action.lower()
         if any(token in lowered for token in ("disable", "isolate", "revoke", "quarantine", "purge", "rotate")):
             return ActionImpact.STATE_MUTATION
-        return ActionImpact.PASSIVE_OBSERVATION
+        return ActionImpact.LOW_IMPACT
 
     def build_plan(
         self,
