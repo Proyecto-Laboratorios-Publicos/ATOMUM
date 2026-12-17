@@ -43,17 +43,37 @@ class PortProbeResult:
 
     def to_scan_finding(self) -> dict[str, Any]:
         """Convierte el resultado en un hallazgo compatible con MitigationEngine.remediate_scan_finding."""
-        signal = (
-            "PQC_GAP"
-            if self.extra.get("quantum_risk_level") == "HIGH"
-            else ("TLS_WEAKNESS" if self.extra.get("tls_version") else "OPEN_PORT")
+        q_risk = str(self.extra.get("quantum_risk_level") or "").upper()
+        tls_audit = self.extra.get("tls_audit") if isinstance(self.extra.get("tls_audit"), dict) else {}
+        tls_findings = tls_audit.get("findings") if isinstance(tls_audit.get("findings"), list) else []
+        has_high_tls = any(
+            str(f.get("severity") or "").upper() in {"HIGH", "CRITICAL"}
+            for f in tls_findings
+            if isinstance(f, dict)
         )
+
+        if q_risk == "HIGH" and has_high_tls:
+            signal = "PQC_GAP"
+            severity = "HIGH"
+        elif self.extra.get("tls_version") and has_high_tls:
+            signal = "TLS_WEAKNESS"
+            severity = "HIGH"
+        elif q_risk == "HIGH":
+            signal = "PQC_GAP"
+            severity = "MEDIUM"
+        elif self.extra.get("tls_version"):
+            signal = "TLS_WEAKNESS"
+            severity = "MEDIUM"
+        else:
+            signal = "OPEN_PORT"
+            severity = "MEDIUM" if self.port in {21, 23, 445, 3389, 6379, 27017} else "LOW"
+
         return {
             "finding_id": f"{self.host}:{self.port}:{self.state.value}",
             "target": self.host,
             "port": self.port,
             "signal": signal,
-            "severity": "HIGH" if self.extra.get("quantum_risk_level") == "HIGH" else "MEDIUM",
+            "severity": severity,
             "technique_id": (
                 self.mitre_techniques[0]
                 if self.mitre_techniques
@@ -131,7 +151,9 @@ def _infer_probe_mitre_techniques(
     if state == PortState.CONFIRMED_OPEN:
         techs.append(MitreTechnique.NETWORK_SERVICE_DISCOVERY.id)
 
-    if port in HTTP_PORTS or (banner_text and any(k in banner_text.upper() for k in ("HTTP", "SSH", "FTP", "SMB"))):
+    if port in HTTP_PORTS or (
+        banner_text and any(k in banner_text.upper() for k in ("HTTP", "SSH", "FTP", "SMB"))
+    ):
         techs.append(MitreTechnique.EXPLOIT_PUBLIC_FACING_APPLICATION.id)
 
     tls_audit = extra.get("tls_audit")
@@ -162,11 +184,12 @@ def _infer_probe_mitre_techniques(
 def _run_coro_sync(coro: Coroutine[Any, Any, Any]) -> Any:
     """Ejecuta una corrutina de forma síncrona incluso si ya hay un event loop en curso."""
     try:
-        running_loop = asyncio.get_running_loop()
+        asyncio.get_running_loop()
+        has_running_loop = True
     except RuntimeError:
-        running_loop = None
+        has_running_loop = False
 
-    if running_loop is None:
+    if not has_running_loop:
         return asyncio.run(coro)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -202,7 +225,7 @@ class HardenedPortDetector:
         self._governance = governance
 
     def _build_ssl_context(self, verify: bool = True) -> ssl.SSLContext:
-        ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
+        ctx = ssl.create_default_context()
         ctx.check_hostname = verify
         ctx.verify_mode = ssl.CERT_REQUIRED if verify else ssl.CERT_NONE
         return ctx
@@ -262,9 +285,12 @@ class HardenedPortDetector:
 
     async def _attach_cbom_metadata(self, host: str, port: int, meta: dict[str, Any]) -> None:
         """Ejecuta auditoría TLS/PQC profunda si está habilitada y adjunta el CBOMAsset a meta."""
+        if meta.get("_cbom_attached"):
+            return
         if not (meta.get("tls_version") or meta.get("cipher_suite")):
             return
 
+        meta["_cbom_attached"] = True
         observed_payload: dict[str, Any] = {
             "host": host,
             "port": port,
@@ -487,7 +513,10 @@ class HardenedPortDetector:
         tasks = [self.probe_port(host=clean_host, port=p) for p in valid_ports]
         results = await asyncio.gather(*tasks)
 
-        confirmed_open = [r for r in results if r.state == PortState.CONFIRMED_OPEN]
+        confirmed_open = sorted(
+            [r for r in results if r.state == PortState.CONFIRMED_OPEN],
+            key=lambda item: item.port,
+        )
         filtered_or_ambiguous = [
             r for r in results if r.state == PortState.FILTERED_OR_AMBIGUOUS
         ]
