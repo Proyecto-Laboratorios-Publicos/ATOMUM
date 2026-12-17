@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -154,8 +154,7 @@ class CBOMAsset(BaseModel):
             self.cbom_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-@dataclass(frozen=True)
-class ServiceEnrichmentResult:
+class ServiceEnrichmentResult(BaseModel):
     cpe_matches: List[CPEMatch]
     cves: List[str]
     cbom_asset: Optional[CBOMAsset]
@@ -535,17 +534,11 @@ class CBOMAnalyzer:
         if not pqc_ready and (tls_ver or cipher or key_alg or kex_group):
             _add_flag("NO_PQC_KEY_EXCHANGE:MEDIUM", "NO_PQC_KEY_EXCHANGE")
 
-        explicit_risk = str(data.get("quantum_risk_level", "")).upper().strip()
-        if explicit_risk in {"LOW", "MEDIUM", "HIGH"}:
-            quantum_risk_level = explicit_risk
-        elif pqc_ready and not has_weak_or_legacy:
-            quantum_risk_level = "LOW"
-        elif tls_ver == "TLSv1.3" and not has_weak_or_legacy:
-            quantum_risk_level = "MEDIUM"
-        else:
-            quantum_risk_level = "HIGH"
+        no_crypto_telemetry = (
+            not tls_ver and not cipher and not key_alg and not sig_alg and not kex_group
+        )
 
-        if not tls_ver and not cipher and not key_alg and not sig_alg and not kex_group:
+        if no_crypto_telemetry:
             pqc_readiness = "no_crypto_telemetry_observed"
         elif pqc_ready and not has_weak_or_legacy:
             pqc_readiness = "pqc_hybrid_enabled"
@@ -553,6 +546,18 @@ class CBOMAnalyzer:
             pqc_readiness = "quantum_vulnerable_or_legacy"
         else:
             pqc_readiness = "classical_tls_needs_pqc_migration"
+
+        explicit_risk = str(data.get("quantum_risk_level", "")).upper().strip()
+        if explicit_risk in {"LOW", "MEDIUM", "HIGH"}:
+            quantum_risk_level = explicit_risk
+        elif no_crypto_telemetry and not has_weak_or_legacy:
+            quantum_risk_level = "UNKNOWN"
+        elif pqc_ready and not has_weak_or_legacy:
+            quantum_risk_level = "LOW"
+        elif tls_ver == "TLSv1.3" and not has_weak_or_legacy:
+            quantum_risk_level = "MEDIUM"
+        else:
+            quantum_risk_level = "HIGH"
 
         resolved_port = port if port is not None else _parse_int_safe(data.get("port"))
         asset_id = (
