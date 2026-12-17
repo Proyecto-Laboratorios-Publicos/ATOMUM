@@ -46,6 +46,18 @@ def _sample_entries() -> list[dict]:
     ]
 
 
+@pytest.fixture
+def sample_repo() -> OfflineCPERepository:
+    """Provee un repositorio CPE offline cargado con las entradas de muestra."""
+    return OfflineCPERepository(_sample_entries())
+
+
+@pytest.fixture
+def cbom_analyzer() -> CBOMAnalyzer:
+    """Provee una instancia limpia de CBOMAnalyzer."""
+    return CBOMAnalyzer()
+
+
 def test_repository_from_json_file_list_and_entries_dict(tmp_path: Path) -> None:
     list_file = tmp_path / "cpe_list.json"
     list_file.write_text(json.dumps(_sample_entries()), encoding="utf-8")
@@ -68,9 +80,10 @@ def test_repository_from_json_file_errors(tmp_path: Path) -> None:
         OfflineCPERepository.from_json_file(invalid_file)
 
 
-def test_correlate_banner_prioritizes_exact_version_and_cvss() -> None:
-    repo = OfflineCPERepository(_sample_entries())
-    matches = repo.correlate_banner("nginx/1.24.0")
+def test_correlate_banner_prioritizes_exact_version_and_cvss(
+    sample_repo: OfflineCPERepository,
+) -> None:
+    matches = sample_repo.correlate_banner("nginx/1.24.0")
 
     assert len(matches) >= 2
     assert isinstance(matches[0], CPEMatch)
@@ -79,22 +92,28 @@ def test_correlate_banner_prioritizes_exact_version_and_cvss() -> None:
     assert "CVE-2023-44487" in matches[0].cves
 
 
-def test_correlate_banner_empty_or_unmatched() -> None:
-    repo = OfflineCPERepository(_sample_entries())
-    assert repo.correlate_banner("") == []
-    assert repo.correlate_banner("unknown-custom-daemon v0.0.1") == []
+def test_correlate_banner_empty_or_unmatched(
+    sample_repo: OfflineCPERepository,
+) -> None:
+    assert sample_repo.correlate_banner("") == []
+    assert sample_repo.correlate_banner("unknown-custom-daemon v0.0.1") == []
 
 
-def test_cbom_analyzer_flags_and_pqc_readiness() -> None:
-    analyzer = CBOMAnalyzer()
-
-    no_crypto = analyzer.inspect_crypto_observation("example.com", {}, port=80, protocol="tcp")
+def test_cbom_analyzer_flags_and_pqc_readiness(
+    cbom_analyzer: CBOMAnalyzer,
+) -> None:
+    no_crypto = cbom_analyzer.inspect_crypto_observation(
+        "example.com",
+        {},
+        port=80,
+        protocol="tcp",
+    )
     assert isinstance(no_crypto, CBOMAsset)
     assert no_crypto.asset_id == "example.com:80"
     assert no_crypto.pqc_readiness == "no_crypto_telemetry_observed"
     assert no_crypto.posture_flags == []
 
-    weak_asset = analyzer.inspect_crypto_observation(
+    weak_asset = cbom_analyzer.inspect_crypto_observation(
         "legacy.internal",
         {
             "tls_version": "TLSv1.0",
@@ -108,11 +127,17 @@ def test_cbom_analyzer_flags_and_pqc_readiness() -> None:
     )
     assert weak_asset.pqc_readiness == "quantum_vulnerable_or_legacy"
     assert any(flag.startswith("WEAK_TLS_VERSION:") for flag in weak_asset.posture_flags)
-    assert any(flag.startswith("DEPRECATED_CIPHER_TOKEN:") for flag in weak_asset.posture_flags)
+    assert any(
+        flag.startswith("DEPRECATED_CIPHER_TOKEN:")
+        for flag in weak_asset.posture_flags
+    )
     assert any(flag.startswith("WEAK_RSA_KEY_SIZE:") for flag in weak_asset.posture_flags)
-    assert any(flag.startswith("WEAK_SIGNATURE_ALGORITHM:") for flag in weak_asset.posture_flags)
+    assert any(
+        flag.startswith("WEAK_SIGNATURE_ALGORITHM:")
+        for flag in weak_asset.posture_flags
+    )
 
-    modern_asset = analyzer.inspect_crypto_observation(
+    modern_asset = cbom_analyzer.inspect_crypto_observation(
         "modern.example.org",
         {
             "tls_version": "TLSv1.3",
@@ -128,16 +153,16 @@ def test_cbom_analyzer_flags_and_pqc_readiness() -> None:
     assert modern_asset.posture_flags == []
 
 
-def test_enrich_service_finding_deduplicates_cves_and_builds_cbom() -> None:
-    repo = OfflineCPERepository(_sample_entries())
-    analyzer = CBOMAnalyzer()
-
+def test_enrich_service_finding_deduplicates_cves_and_builds_cbom(
+    sample_repo: OfflineCPERepository,
+    cbom_analyzer: CBOMAnalyzer,
+) -> None:
     result = enrich_service_finding(
         target="198.51.100.10",
         port=443,
         banner="nginx/1.24.0",
-        repository=repo,
-        crypto_analyzer=analyzer,
+        repository=sample_repo,
+        crypto_analyzer=cbom_analyzer,
         observed_crypto={
             "tls_version": "TLSv1.2",
             "cipher_suite": "ECDHE-RSA-AES128-GCM-SHA256",
