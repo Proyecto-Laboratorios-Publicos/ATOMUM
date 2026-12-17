@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 from security.mitre.mappings import MitreMapping
@@ -17,6 +18,10 @@ _SPECIFIC_MITIGATIONS: dict[str, str] = {
         "Limitar banners y metadatos expuestos en servicios, endurecer permisos de lectura y "
         "auditar consultas de inventario o enumeración (T1082)."
     ),
+    MitreTechnique.QUERY_REGISTRY.id: (
+        "Auditar accesos a claves sensibles del registro, restringir consultas remotas y "
+        "monitorear procesos no autorizados que consulten configuración del sistema (T1012)."
+    ),
     MitreTechnique.EXPLOIT_PUBLIC_FACING_APPLICATION.id: (
         "Mantener parches de seguridad al día, desplegar WAF con reglas actualizadas, "
         "validar entradas y aislar servicios expuestos (T1190)."
@@ -25,6 +30,42 @@ _SPECIFIC_MITIGATIONS: dict[str, str] = {
         "Aplicar MFA resistente a phishing, rotación de credenciales, principio de mínimo "
         "privilegio y alertas ante accesos fuera de patrón (T1078)."
     ),
+    MitreTechnique.ACCOUNT_MANIPULATION.id: (
+        "Restringir permisos de gestión de identidades/roles, habilitar alertas en cambios de "
+        "privilegios o claves/tokens y aplicar revisión periódica de accesos (T1098)."
+    ),
+    MitreTechnique.CREATE_OR_MODIFY_SYSTEM_PROCESS.id: (
+        "Proteger servicios y demonios críticos, monitorear creación/modificación de servicios "
+        "y validar integridad de binarios o unidades de sistema (T1543)."
+    ),
+    MitreTechnique.BOOT_OR_LOGON_AUTORUN_EXECUTION.id: (
+        "Auditar puntos de persistencia al arranque o inicio de sesión (Run keys, tareas "
+        "programadas, scripts de perfil) y bloquear escrituras no autorizadas (T1547)."
+    ),
+    MitreTechnique.EXPLOITATION_FOR_PRIVILEGE_ESCALATION.id: (
+        "Aplicar parches de kernel y componentes privilegiados, limitar capacidades/SUID/sudo "
+        "y detectar transiciones de privilegio anómalas (T1068)."
+    ),
+    MitreTechnique.MODIFY_REGISTRY.id: (
+        "Proteger claves críticas del registro, bloquear escrituras desde procesos no "
+        "autorizados y alertar sobre cambios en configuraciones de defensa o arranque (T1112)."
+    ),
+    MitreTechnique.IMPAIR_DEFENSES.id: (
+        "Proteger agentes EDR/AV y reglas de firewall mediante tamper protection, restringir "
+        "permisos administrativos y alertar ante detención de servicios de seguridad (T1562)."
+    ),
+    MitreTechnique.OBFUSCATED_FILES_OR_INFORMATION.id: (
+        "Inspeccionar cargas codificadas/cifradas en tránsito o disco, reforzar análisis de "
+        "comportamiento en tiempo de ejecución y auditar scripts ofuscados (T1027)."
+    ),
+    MitreTechnique.WEAKEN_ENCRYPTION.id: (
+        "Deshabilitar protocolos obsoletos (SSLv3, TLS 1.0/1.1), suites sin PFS o con RC4/3DES/CBC "
+        "y algoritmos de firma débiles como SHA-1 o MD5 (T1600)."
+    ),
+    MitreTechnique.OS_CREDENTIAL_DUMPING.id: (
+        "Bloquear acceso directo a memoria de procesos de autenticación (ej. LSASS), habilitar "
+        "Credential Guard/protección de memoria y monitorear volcados de credenciales (T1003)."
+    ),
     MitreTechnique.ADVERSARY_IN_THE_MIDDLE.id: (
         "Exigir TLS moderno con HSTS y validación estricta de certificados X.509/CAA, "
         "evitando downgrades o suplantación en red (T1557)."
@@ -32,10 +73,6 @@ _SPECIFIC_MITIGATIONS: dict[str, str] = {
     MitreTechnique.NETWORK_SNIFFING.id: (
         "Cifrar todo el tráfico en tránsito con TLS 1.3 y grupos híbridos PQC (ej. "
         "X25519MLKEM768) para mitigar 'Harvest Now, Decrypt Later' y captura pasiva (T1040)."
-    ),
-    MitreTechnique.WEAKEN_ENCRYPTION.id: (
-        "Deshabilitar protocolos obsoletos (SSLv3, TLS 1.0/1.1), suites sin PFS o con RC4/3DES/CBC "
-        "y algoritmos de firma débiles como SHA-1 o MD5 (T1600)."
     ),
 }
 
@@ -52,19 +89,15 @@ class SecurityAnalyzer:
 
     @staticmethod
     def _normalize_technique_id(technique_id: str | MitreTechnique | None) -> str:
-        if isinstance(technique_id, MitreTechnique):
-            return technique_id.id.strip().upper()
+        """Normaliza una técnica (instancia, ID 'T1046', subtécnica o nombre) a ID upper."""
+        parsed = MitreTechnique.parse(technique_id)
+        if parsed is not None:
+            return parsed.id.strip().upper()
         if not isinstance(technique_id, str):
             return ""
         cleaned = technique_id.strip()
         if not cleaned:
             return ""
-        by_id = MitreTechnique.from_id(cleaned)
-        if by_id is not None:
-            return by_id.id.strip().upper()
-        by_name = MitreTechnique.from_name(cleaned)
-        if by_name is not None:
-            return by_name.id.strip().upper()
         return cleaned.upper()
 
     def analyze_event(self, technique_id: str | MitreTechnique) -> dict[str, Any]:
@@ -88,14 +121,21 @@ class SecurityAnalyzer:
             }
 
         technique = MitreTechnique.from_id(normalized_id)
+        base_technique_id = normalized_id.split(".", 1)[0]
 
         associated_tactics: list[str] = []
         associated_tactic_ids: list[str] = []
 
-        for tactic in MitreTactic:
-            mapped = self.mapping.map_tactic_to_technique(tactic.id, normalized_id)
+        for tactic in MitreTactic.ordered():
+            mapped = self.mapping.map_tactic_to_technique(
+                tactic.id, normalized_id
+            ) or self.mapping.map_tactic_to_technique(tactic.id, base_technique_id)
             tactic_matches = bool(mapped) or (
-                technique is not None and technique.tactic.lower() == tactic.value.lower()
+                technique is not None
+                and (
+                    technique.tactic_enum == tactic
+                    or technique.tactic.strip().lower() == tactic.tactic_name.lower()
+                )
             )
             if tactic_matches:
                 tactic_label = str(tactic)
@@ -112,19 +152,23 @@ class SecurityAnalyzer:
             "status": "threat_identified" if associated_tactics else "unknown_technique",
         }
 
-    def analyze_events(self, technique_ids: list[str | MitreTechnique]) -> list[dict[str, Any]]:
+    def analyze_events(
+        self, technique_ids: Iterable[str | MitreTechnique]
+    ) -> list[dict[str, Any]]:
         """Analiza una secuencia de técnicas de forma determinista sin duplicar resultados."""
         results: list[dict[str, Any]] = []
         seen: set[str] = set()
         for raw_id in technique_ids:
             normalized = self._normalize_technique_id(raw_id)
-            if normalized in seen:
+            if not normalized or normalized in seen:
                 continue
             seen.add(normalized)
             results.append(self.analyze_event(raw_id))
         return results
 
-    def summarize_events(self, technique_ids: list[str | MitreTechnique]) -> dict[str, Any]:
+    def summarize_events(
+        self, technique_ids: Iterable[str | MitreTechnique]
+    ) -> dict[str, Any]:
         """Genera un resumen consolidado de técnicas y tácticas a partir de una lista."""
         analyzed = self.analyze_events(technique_ids)
         unique_techniques: list[str] = []
@@ -162,11 +206,15 @@ class SecurityAnalyzer:
         if normalized_id in _SPECIFIC_MITIGATIONS:
             return _SPECIFIC_MITIGATIONS[normalized_id]
 
-        technique = MitreTechnique.from_id(normalized_id)
+        base_technique_id = normalized_id.split(".", 1)[0]
+        if base_technique_id in _SPECIFIC_MITIGATIONS:
+            return _SPECIFIC_MITIGATIONS[base_technique_id]
+
+        technique = MitreTechnique.from_id(base_technique_id)
         if technique is not None:
             return (
                 f"Revisar controles de detección y mitigación para {technique.value} "
-                f"({technique.id}) bajo la táctica {technique.tactic} según MITRE ATT&CK."
+                f"({normalized_id}) bajo la táctica {technique.tactic} según MITRE ATT&CK."
             )
         return (
             f"Revisar controles de detección y mitigación para la técnica {normalized_id} "
