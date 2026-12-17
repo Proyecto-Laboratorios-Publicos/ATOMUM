@@ -116,6 +116,22 @@ def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
     return False
 
 
+def _network_has_forbidden_ip(network: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
+    """Comprueba extremos y hosts representativos de una red CIDR contra la política anti-SSRF."""
+    sample_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [
+        network.network_address,
+        network.broadcast_address,
+    ]
+    first_host = next(network.hosts(), None)
+    if first_host is not None:
+        sample_ips.append(first_host)
+    if network.num_addresses > 2:
+        last_host = ipaddress.ip_address(int(network.broadcast_address) - 1)
+        sample_ips.append(last_host)
+
+    return any(_is_forbidden_ip(ip_item) for ip_item in sample_ips)
+
+
 def validate_target(target: str) -> tuple[bool, str]:
     """Valida que el objetivo ingresado (IP o dominio) sea seguro y no viole anti-SSRF.
 
@@ -139,7 +155,7 @@ def validate_target(target: str) -> tuple[bool, str]:
     if "/" in normalized:
         try:
             network = ipaddress.ip_network(normalized, strict=False)
-            if _is_forbidden_ip(network.network_address) or _is_forbidden_ip(network.broadcast_address):
+            if _network_has_forbidden_ip(network):
                 return (
                     False,
                     f"Objetivo bloqueado por seguridad (SSRF Shield): el rango {normalized} "
