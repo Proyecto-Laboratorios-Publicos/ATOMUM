@@ -37,6 +37,8 @@ except Exception:
 
 from config.settings import settings
 
+__all__ = ["PersistentStore"]
+
 logger = logging.getLogger(__name__)
 
 
@@ -75,6 +77,15 @@ def _normalize_postgres_url(raw_url: Optional[str]) -> Optional[str]:
         pass
 
     return cleaned
+
+
+def _escape_like_pattern(raw: str) -> str:
+    """Escapa caracteres especiales de SQL LIKE/ILIKE."""
+    return (
+        raw.replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
 
 
 class _AtRestCipher:
@@ -186,6 +197,7 @@ class PersistentStore:
         self.default_retention_hours = max(1, default_retention_hours)
         self._cipher = _AtRestCipher(encryption_key)
         self._local_store: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        self._async_http_client: Optional[httpx.AsyncClient] = None
 
         raw_db_url = (
             _resolve_secret(getattr(settings, "POSTGRES_DATABASE_URL", None))
@@ -200,6 +212,17 @@ class PersistentStore:
 
         if self.db_url and psycopg2 is not None:
             self._ensure_db_ready(force=True)
+
+    def _get_async_client(self) -> httpx.AsyncClient:
+        if self._async_http_client is None or self._async_http_client.is_closed:
+            self._async_http_client = httpx.AsyncClient(timeout=8.0)
+        return self._async_http_client
+
+    async def aclose(self) -> None:
+        """Cierra de forma segura el cliente HTTP asíncrono si está abierto."""
+        if self._async_http_client is not None and not self._async_http_client.is_closed:
+            await self._async_http_client.aclose()
+        self._async_http_client = None
 
     def _get_db_connection(self) -> Any:
         if not self.db_url or psycopg2 is None:
@@ -278,11 +301,11 @@ class PersistentStore:
         payload = [command] + list(args)
 
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                response = await client.post(self.redis_url, headers=headers, json=payload)
-                response.raise_for_status()
-                data = response.json()
-                return data.get("result") if isinstance(data, dict) else data
+            client = self._get_async_client()
+            response = await client.post(self.redis_url, headers=headers, json=payload)
+            response.raise_for_status()
+            data = response.json()
+            return data.get("result") if isinstance(data, dict) else data
         except Exception as e:
             logger.warning("Error en llamada a Redis REST API (%s): %s", command, e)
             return None
@@ -352,6 +375,8 @@ class PersistentStore:
             expires_at = envelope.get("expires_at")
             if expires_at:
                 exp_dt = datetime.fromisoformat(expires_at)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
                 if datetime.now(timezone.utc) >= exp_dt:
                     return None
             decrypted_json = self._cipher.decrypt_str(envelope["data"])
@@ -367,7 +392,10 @@ class PersistentStore:
         ttl_seconds: Optional[int] = None,
     ) -> None:
         """Persiste un registro en caché local, Redis y PostgreSQL (si está disponible)."""
-        full_key = f"{self.namespace}:{key}"
+        clean_key = str(key).strip()
+        if not clean_key:
+            return
+        full_key = f"{self.namespace}:{clean_key}"
         encoded = self._encode_envelope(value, ttl_seconds=ttl_seconds)
         envelope_dict = json.loads(encoded)
 
@@ -401,11 +429,14 @@ class PersistentStore:
             except Exception as exc:
                 self._db_available = False
                 self._db_error = str(exc)
-                logger.warning("No se pudo escribir '%s' en PostgreSQL: %s", key, exc)
+                logger.warning("No se pudo escribir '%s' en PostgreSQL: %s", clean_key, exc)
 
     async def get_item(self, key: str) -> Optional[Any]:
         """Recupera y descifra un registro desde caché local, Redis o PostgreSQL."""
-        full_key = f"{self.namespace}:{key}"
+        clean_key = str(key).strip()
+        if not clean_key:
+            return None
+        full_key = f"{self.namespace}:{clean_key}"
 
         # 1. Lectura rápida en memoria local vigente
         local_env = self._local_store.get(full_key)
@@ -446,15 +477,17 @@ class PersistentStore:
             except Exception as exc:
                 self._db_available = False
                 self._db_error = str(exc)
-                logger.warning("No se pudo leer '%s' desde PostgreSQL: %s", key, exc)
+                logger.warning("No se pudo leer '%s' desde PostgreSQL: %s", clean_key, exc)
 
         return None
 
     async def list_keys(self, prefix: str = "", limit: int = 100) -> List[str]:
         """Lista claves almacenadas bajo un prefijo (útil para sincronizar UI y workers)."""
-        search_prefix = f"{self.namespace}:{prefix}%"
+        clean_prefix = str(prefix or "")
+        safe_limit = max(1, int(limit))
+        escaped_prefix = _escape_like_pattern(clean_prefix)
+        search_prefix = f"{self.namespace}:{escaped_prefix}%"
         strip_len = len(f"{self.namespace}:")
-        found: List[str] = []
 
         if self._ensure_db_ready():
             try:
@@ -464,30 +497,32 @@ class PersistentStore:
                     cur.execute(
                         """
                         SELECT key FROM system_metadata
-                        WHERE key LIKE %s
+                        WHERE key LIKE %s ESCAPE '\\'
                         ORDER BY updated_at DESC
                         LIMIT %s;
                         """,
-                        (search_prefix, max(1, int(limit))),
+                        (search_prefix, safe_limit),
                     )
-                    found = [row[0][strip_len:] for row in cur.fetchall() if row and row[0]]
-                    return found
+                    return [row[0][strip_len:] for row in cur.fetchall() if row and row[0]]
                 finally:
                     cur.close()
                     conn.close()
             except Exception as exc:
                 logger.warning("No se pudieron listar claves desde PostgreSQL: %s", exc)
 
-        local_prefix = f"{self.namespace}:{prefix}"
+        local_prefix = f"{self.namespace}:{clean_prefix}"
         return [
             k[strip_len:]
             for k in reversed(self._local_store.keys())
             if k.startswith(local_prefix)
-        ][:limit]
+        ][:safe_limit]
 
     async def delete_item(self, key: str) -> None:
         """Elimina una clave de todas las capas de persistencia."""
-        full_key = f"{self.namespace}:{key}"
+        clean_key = str(key).strip()
+        if not clean_key:
+            return
+        full_key = f"{self.namespace}:{clean_key}"
         self._local_store.pop(full_key, None)
         await self._redis_call("DEL", full_key)
         if self._ensure_db_ready():
@@ -505,7 +540,7 @@ class PersistentStore:
             except Exception as exc:
                 self._db_available = False
                 self._db_error = str(exc)
-                logger.warning("No se pudo eliminar '%s' en PostgreSQL: %s", key, exc)
+                logger.warning("No se pudo eliminar '%s' en PostgreSQL: %s", clean_key, exc)
 
     def purge_expired_local(self) -> int:
         """Purga registros expirados de la memoria local."""
@@ -516,8 +551,12 @@ class PersistentStore:
                 expired_keys.append(k)
                 continue
             exp = env.get("expires_at")
-            if exp and now >= datetime.fromisoformat(exp):
-                expired_keys.append(k)
+            if exp:
+                exp_dt = datetime.fromisoformat(exp)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                if now >= exp_dt:
+                    expired_keys.append(k)
         for k in expired_keys:
             self._local_store.pop(k, None)
         return len(expired_keys)
