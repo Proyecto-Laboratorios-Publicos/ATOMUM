@@ -35,6 +35,8 @@ try:
 except Exception:
     GoalScheduler = None  # type: ignore[assignment]
 
+__all__ = ["autonomous_iteration", "main_loop"]
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -47,7 +49,7 @@ _STOP_REQUESTED = False
 def _handle_stop_signal(signum: int, _frame: Any) -> None:
     global _STOP_REQUESTED
     _STOP_REQUESTED = True
-    logger.info(f"🛑 Señal de detención recibida ({signum}). Finalizando al término del ciclo...")
+    logger.info("🛑 Señal de detención recibida (%s). Finalizando al término del ciclo...", signum)
 
 
 def _get_setting(attr_name: str, env_names: tuple[str, ...], default: Any) -> Any:
@@ -126,6 +128,43 @@ def _accept_feedback(feedback: Any) -> bool:
     return bool(AcceptancePolicy.accept(feedback=feedback))
 
 
+def _build_governance(github_repo: str) -> GovernanceController:
+    clean_repo = (github_repo or "").strip() or GitHubPRClient.DEFAULT_REPO
+    domains = ["github.com", clean_repo]
+    if "/" in clean_repo:
+        owner = clean_repo.split("/", 1)[0].strip()
+        if owner and owner not in domains:
+            domains.append(owner)
+    return GovernanceController(ScopePolicy(allowed_domains=domains))
+
+
+def _extract_candidate_code(patch_proposal: Any, repo_path: str) -> Optional[str]:
+    for attr in ("candidate_code", "updated_code", "code"):
+        val = getattr(patch_proposal, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val
+    rel_path = getattr(patch_proposal, "file_path", None)
+    if isinstance(rel_path, str) and rel_path.strip():
+        full_path = os.path.join(repo_path, rel_path.lstrip("/"))
+        if os.path.isfile(full_path) and full_path.endswith(".py"):
+            try:
+                with open(full_path, "r", encoding="utf-8") as fh:
+                    return fh.read()
+            except Exception:
+                return None
+    return None
+
+
+async def _sleep_interruptible(seconds: float) -> None:
+    """Espera en pasos cortos para responder rápido a señales de detención."""
+    remaining = max(0.0, float(seconds))
+    step = 1.0
+    while remaining > 0.0 and not _STOP_REQUESTED:
+        chunk = min(step, remaining)
+        await asyncio.sleep(chunk)
+        remaining -= chunk
+
+
 async def autonomous_iteration() -> None:
     """Ejecuta una única iteración del ciclo de auto-mejora."""
     logger.info("🔄 Iniciando nueva iteración del bucle autónomo...")
@@ -138,22 +177,37 @@ async def autonomous_iteration() -> None:
             "ATOMUM Autonomous Bot <bot@atomum.local>",
         )
     )
-    github_repo: str = str(
+    raw_github_repo: str = str(
         _get_setting(
             "github_repo",
             ("GITHUB_REPOSITORY", "ATOMUM_GITHUB_REPO"),
             GitHubPRClient.DEFAULT_REPO,
         )
-    )
+    ).strip()
+    github_repo: str = raw_github_repo if "/" in raw_github_repo else GitHubPRClient.DEFAULT_REPO
     github_token: Optional[str] = _get_setting(
         "github_api_key",
         ("GH_TOKEN", "GITHUB_TOKEN"),
         None,
     )
 
+    governance = _build_governance(github_repo)
+    active_ok, halt_reason = governance.emergency_stop.check_active()
+    if not active_ok:
+        msg = halt_reason or "EmergencyStop activo"
+        if hasattr(governance, "record_event"):
+            governance.record_event(
+                event_type="loop_blocked_emergency_stop",
+                actor="autonomous_loop",
+                target=github_repo,
+                details={"reason": msg},
+            )
+        logger.warning("🛑 Iteración detenida por EmergencyStop: %s", msg)
+        return
+
     goal = _select_goal()
     goal_desc = str(getattr(goal, "description", goal)).strip()
-    logger.info(f"🎯 Objetivo seleccionado: {goal_desc}")
+    logger.info("🎯 Objetivo seleccionado: %s", goal_desc)
 
     diff = await _propose_patch(goal=goal)
     logger.info("🛠️ Parche propuesto por CognitiveEngine.")
@@ -172,6 +226,9 @@ async def autonomous_iteration() -> None:
 
     if _accept_feedback(feedback=feedback):
         logger.info("👍 Parche aprobado por la política de aceptación.")
+        if not github_token:
+            logger.warning("⚠️ GH_TOKEN / GITHUB_TOKEN no configurado; se omite publicación de PR.")
+            return
 
         git = GitInterface(repo_path=repo_path)
         slug = "".join(ch if ch.isalnum() else "-" for ch in goal_desc.lower()).strip("-")[:20]
@@ -186,10 +243,6 @@ async def autonomous_iteration() -> None:
         git.push()
 
         pr_client = GitHubPRClient(token=github_token)
-        owner = github_repo.split("/", 1)[0]
-        governance = GovernanceController(
-            ScopePolicy(allowed_domains=["github.com", owner])
-        )
         workflow = ProtectedPullRequestWorkflow(
             governance=governance,
             pr_client=pr_client,
@@ -201,6 +254,7 @@ async def autonomous_iteration() -> None:
             if hasattr(feedback, "to_markdown")
             else str(feedback.summary())
         )
+        candidate_code = _extract_candidate_code(patch_proposal, repo_path)
         result = workflow.request_and_create_pr(
             actor="autonomous_agent",
             repo=github_repo,
@@ -208,15 +262,16 @@ async def autonomous_iteration() -> None:
             base_branch="main",
             title=goal_desc,
             body=body_md,
+            candidate_python_code=candidate_code,
             approver="automation_gate",
         )
 
         if getattr(result, "created", False):
             pr_num = (getattr(result, "pr_info", None) or {}).get("number")
-            logger.info(f"🚀 PR creado con éxito: #{pr_num}")
+            logger.info("🚀 PR creado con éxito: #%s", pr_num)
         else:
             reason = getattr(getattr(result, "decision", None), "reason", "Motivo no especificado")
-            logger.warning(f"🛑 PR no creado: {reason}")
+            logger.warning("🛑 PR no creado: %s", reason)
     else:
         logger.info("🛑 Parche rechazado por la política de aceptación.")
 
@@ -231,13 +286,15 @@ async def main_loop() -> None:
             await autonomous_iteration()
             backoff = 1.0
         except Exception as exc:
-            logger.exception(f"❌ Error inesperado en el bucle: {exc}")
-            await asyncio.sleep(backoff)
+            logger.exception("❌ Error inesperado en el bucle: %s", exc)
+            if _STOP_REQUESTED:
+                break
+            await _sleep_interruptible(backoff)
             backoff = min(backoff * 2.0, 60.0)
         else:
             if _STOP_REQUESTED:
                 break
-            await asyncio.sleep(30.0)
+            await _sleep_interruptible(30.0)
 
 
 if __name__ == "__main__":
