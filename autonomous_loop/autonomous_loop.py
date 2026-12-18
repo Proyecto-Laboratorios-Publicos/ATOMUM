@@ -138,6 +138,24 @@ def _build_governance(github_repo: str) -> GovernanceController:
     return GovernanceController(ScopePolicy(allowed_domains=domains))
 
 
+def _record_loop_event(
+    governance: GovernanceController,
+    event_type: str,
+    target: str,
+    details: dict[str, Any],
+) -> None:
+    if hasattr(governance, "record_event"):
+        try:
+            governance.record_event(
+                event_type=event_type,
+                actor="autonomous_loop",
+                target=target,
+                details=details,
+            )
+        except Exception:
+            pass
+
+
 def _extract_candidate_code(patch_proposal: Any, repo_path: str) -> Optional[str]:
     for attr in ("candidate_code", "updated_code", "code"):
         val = getattr(patch_proposal, attr, None)
@@ -195,18 +213,17 @@ async def autonomous_iteration() -> None:
     active_ok, halt_reason = governance.emergency_stop.check_active()
     if not active_ok:
         msg = halt_reason or "EmergencyStop activo"
-        if hasattr(governance, "record_event"):
-            governance.record_event(
-                event_type="loop_blocked_emergency_stop",
-                actor="autonomous_loop",
-                target=github_repo,
-                details={"reason": msg},
-            )
+        _record_loop_event(
+            governance,
+            event_type="loop_blocked_emergency_stop",
+            target=github_repo,
+            details={"reason": msg},
+        )
         logger.warning("🛑 Iteración detenida por EmergencyStop: %s", msg)
         return
 
     goal = _select_goal()
-    goal_desc = str(getattr(goal, "description", goal)).strip()
+    goal_desc = " ".join(str(getattr(goal, "description", goal)).split()).strip()
     logger.info("🎯 Objetivo seleccionado: %s", goal_desc)
 
     diff = await _propose_patch(goal=goal)
@@ -225,8 +242,26 @@ async def autonomous_iteration() -> None:
     logger.info(feedback.summary())
 
     if _accept_feedback(feedback=feedback):
+        active_ok, halt_reason = governance.emergency_stop.check_active()
+        if not active_ok:
+            msg = halt_reason or "EmergencyStop activo tras pruebas"
+            _record_loop_event(
+                governance,
+                event_type="loop_blocked_before_push",
+                target=github_repo,
+                details={"reason": msg, "goal": goal_desc},
+            )
+            logger.warning("🛑 Publicación detenida por EmergencyStop: %s", msg)
+            return
+
         logger.info("👍 Parche aprobado por la política de aceptación.")
         if not github_token:
+            _record_loop_event(
+                governance,
+                event_type="loop_pr_skipped_no_token",
+                target=github_repo,
+                details={"goal": goal_desc},
+            )
             logger.warning("⚠️ GH_TOKEN / GITHUB_TOKEN no configurado; se omite publicación de PR.")
             return
 
@@ -273,6 +308,12 @@ async def autonomous_iteration() -> None:
             reason = getattr(getattr(result, "decision", None), "reason", "Motivo no especificado")
             logger.warning("🛑 PR no creado: %s", reason)
     else:
+        _record_loop_event(
+            governance,
+            event_type="loop_patch_rejected",
+            target=github_repo,
+            details={"goal": goal_desc, "summary": str(feedback.summary())},
+        )
         logger.info("🛑 Parche rechazado por la política de aceptación.")
 
     logger.info("✅ Iteración completada con éxito.")
