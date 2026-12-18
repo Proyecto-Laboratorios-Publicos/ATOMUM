@@ -19,6 +19,21 @@ import uuid
 
 from pydantic import BaseModel, Field
 
+__all__ = [
+    "GENESIS_HASH",
+    "ActionImpact",
+    "ScopePolicy",
+    "GovernanceDecision",
+    "ValidatedEvidence",
+    "LLMTriage",
+    "AuditRecord",
+    "AuditFindingEnvelope",
+    "EmergencyStop",
+    "ScopeGuard",
+    "HumanApprovalGate",
+    "GovernanceController",
+]
+
 GENESIS_HASH = "0" * 64
 
 
@@ -535,6 +550,7 @@ class GovernanceController:
         self._lock = threading.Lock()
         self.audit_log: list[AuditRecord] = []
         self._anchor_hash: str = GENESIS_HASH
+        self._external_verified_count: int = 0
 
     def _record(
         self,
@@ -562,11 +578,36 @@ class GovernanceController:
                 self._anchor_hash = dropped.record_hash
             return rec
 
+    def record_event(
+        self,
+        event_type: str,
+        actor: str = "telemetry_sync",
+        target: str | None = None,
+        action: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> AuditRecord:
+        """Registra de forma pública y segura un evento de telemetría o gobernanza."""
+        return self._record(
+            event_type=str(event_type or "telemetry_event").strip(),
+            actor=str(actor or "telemetry_sync").strip(),
+            outcome="recorded",
+            target=target,
+            action=action,
+            details=details or {},
+        )
+
+    def sync_external_verified_count(self, count: int) -> int:
+        """Actualiza el conteo de referencia observado desde cadenas externas (ej. ContextService)."""
+        with self._lock:
+            self._external_verified_count = max(0, int(count))
+            return self._external_verified_count
+
     def verify_audit_chain(self) -> tuple[bool, str]:
         """Verifica la integridad criptográfica SHA-256 de toda la cadena de auditoría."""
         with self._lock:
             expected_prev = self._anchor_hash
             verified_count = 0
+            ext_count = self._external_verified_count
             for idx, record in enumerate(self.audit_log):
                 if record.prev_hash != expected_prev:
                     return False, f"Ruptura de enlace prev_hash en índice {idx} ({record.record_id})"
@@ -575,8 +616,10 @@ class GovernanceController:
                     return False, f"Alteración detectada en record_hash en índice {idx} ({record.record_id})"
                 expected_prev = record.record_hash
                 verified_count += 1
-            if verified_count == 0:
+            if verified_count == 0 and ext_count == 0:
                 return True, "Cadena de auditoría íntegra (0 registros verificados; sin eventos aún)"
+            if verified_count == 0 and ext_count > 0:
+                return True, f"Cadena de auditoría íntegra ({ext_count} registros en contexto compartido)"
             return True, f"Cadena de auditoría íntegra ({verified_count} registros verificados)"
 
     def telemetry_summary(self) -> dict[str, Any]:
@@ -584,11 +627,14 @@ class GovernanceController:
         chain_ok, chain_msg = self.verify_audit_chain()
         with self._lock:
             total_records = len(self.audit_log)
+            ext_count = self._external_verified_count
             head_hash = self.audit_log[-1].record_hash if self.audit_log else self._anchor_hash
         return {
             "audit_chain_valid": chain_ok,
             "audit_chain_status": chain_msg,
             "verified_records": total_records if chain_ok else 0,
+            "external_verified_records": ext_count if chain_ok else 0,
+            "total_observed_records": (total_records + ext_count) if chain_ok else 0,
             "anchor_hash": self._anchor_hash,
             "head_hash": head_hash,
             "emergency_stop": self.emergency_stop.status(),
