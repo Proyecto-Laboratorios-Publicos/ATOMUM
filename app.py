@@ -250,13 +250,25 @@ def _refresh_bitacora_cache(limit: int = 25) -> None:
 
 
 def _record_synced_event(event_type: str, raw_details: Any) -> None:
-    """Registra el evento acotado en ContextManager y lo encadena con SHA-256 en ContextService."""
+    """Registra el evento acotado en ContextManager, gobernanza y cadena SHA-256."""
     summary = _bounded_log_text(raw_details, max_chars=DEFAULT_LOG_EXCERPT_CHARS)
     if shared_context_mgr is not None and hasattr(shared_context_mgr, "log_event"):
         try:
             shared_context_mgr.log_event(event_type, summary)
         except Exception:
             pass
+
+    if auto_runner is not None and getattr(auto_runner, "governance", None) is not None:
+        gov = auto_runner.governance
+        if hasattr(gov, "record_event"):
+            try:
+                gov.record_event(
+                    event_type=event_type,
+                    actor="streamlit_ui",
+                    details={"summary": summary},
+                )
+            except Exception:
+                pass
 
     if context_store is not None and hasattr(context_store, "append_chained_event"):
         ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -604,16 +616,46 @@ with st.expander("📜 Bitácora Compartida del SOC (Memoria Persistente Cloud)"
                 details = _bounded_log_text(ev.get("details", ""), max_chars=DEFAULT_LOG_EXCERPT_CHARS)
                 st.markdown(f"- `#{ev_id}` **`[{ev_type}]`** `{ts}` — {details}")
 
+            option_map = {
+                f"#{ev.get('id', '?')} · {ev.get('timestamp', '')} · [{ev.get('type', 'EVENT')}] — "
+                f"{_bounded_log_text(ev.get('details', ''), max_chars=75)}": ev
+                for ev in ordered_events
+            }
+            option_labels = list(option_map.keys())
+
+            if hasattr(shared_context_mgr, "update_event_details"):
+                st.markdown("---")
+                st.markdown("##### ✏️ Editar registro de bitácora")
+                edit_label = st.selectbox(
+                    "Elegí el registro a editar:",
+                    options=option_labels,
+                    key="bitacora_edit_select",
+                )
+                target_ev = option_map[edit_label]
+                edited_text = st.text_input(
+                    "Nuevo texto del detalle:",
+                    value=str(target_ev.get("details", "")),
+                    key="bitacora_edit_input",
+                )
+                if st.button("💾 Guardar Cambios"):
+                    updated = shared_context_mgr.update_event_details(
+                        event_id=target_ev.get("db_id") or target_ev.get("id"),
+                        new_details=edited_text,
+                        fingerprint=target_ev.get("fingerprint"),
+                    )
+                    _refresh_bitacora_cache(limit=25)
+                    if updated:
+                        st.success("Registro actualizado.")
+                        st.rerun()
+                    else:
+                        st.warning("No se pudo actualizar el registro seleccionado.")
+
             if hasattr(shared_context_mgr, "delete_selected_events"):
                 st.markdown("---")
-                option_map = {
-                    f"#{ev.get('id', '?')} · {ev.get('timestamp', '')} · [{ev.get('type', 'EVENT')}] — "
-                    f"{_bounded_log_text(ev.get('details', ''), max_chars=75)}": ev
-                    for ev in ordered_events
-                }
+                st.markdown("##### 🗑️ Eliminar registros de bitácora")
                 selected_labels = st.multiselect(
                     "Seleccioná qué registros puntuales querés eliminar de la bitácora:",
-                    options=list(option_map.keys()),
+                    options=option_labels,
                     key="bitacora_delete_multiselect",
                 )
                 if selected_labels and st.button("🗑️ Eliminar Seleccionados"):
@@ -645,7 +687,6 @@ with st.expander("📜 Bitácora Compartida del SOC (Memoria Persistente Cloud)"
 
 with st.expander("🩺 Telemetría y Salud del Plano de Gobernanza (SOC v5.1)"):
     if auto_runner is not None and getattr(auto_runner, "governance", None) is not None:
-        chain_ok, chain_msg = auto_runner.governance.verify_audit_chain()
         ctx_chain_ok, ctx_chain_count = (True, 0)
         if context_store is not None and hasattr(context_store, "verify_chain"):
             try:
@@ -654,6 +695,14 @@ with st.expander("🩺 Telemetría y Salud del Plano de Gobernanza (SOC v5.1)"):
                 )
             except Exception:
                 ctx_chain_ok, ctx_chain_count = (True, 0)
+
+        if hasattr(auto_runner.governance, "sync_external_verified_count"):
+            try:
+                auto_runner.governance.sync_external_verified_count(ctx_chain_count)
+            except Exception:
+                pass
+
+        chain_ok, chain_msg = auto_runner.governance.verify_audit_chain()
 
         col_h1, col_h2, col_h3 = st.columns(3)
         with col_h1:
