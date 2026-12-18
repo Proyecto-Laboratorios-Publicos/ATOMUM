@@ -12,6 +12,17 @@ try:
 except Exception:
     settings = None  # type: ignore[assignment]
 
+__all__ = ["GitHubPRClient"]
+
+
+def _clean_branch_name(branch: str) -> str:
+    cleaned = (branch or "").strip().split(":", 1)[-1]
+    return cleaned.removeprefix("refs/heads/").strip()
+
+
+def _clean_repo_path(path: str) -> str:
+    return (path or "").strip().lstrip("/")
+
 
 class GitHubPRClient:
     """Cliente robusto para gestionar ramas, Pull Requests y Workflows vía API REST de GitHub."""
@@ -36,8 +47,14 @@ class GitHubPRClient:
             "X-GitHub-Api-Version": "2022-11-28",
         }
 
+    def _resolve_repo(self, repo: Optional[str]) -> str:
+        cleaned = (repo or "").strip()
+        return cleaned or self.DEFAULT_REPO
+
     def _get_branch_sha(self, client: httpx.Client, repo: str, branch: str) -> Optional[str]:
-        clean_branch = branch.split(":", 1)[-1]
+        clean_branch = _clean_branch_name(branch)
+        if not clean_branch:
+            return None
         resp = client.get(
             f"{self.base_url}/repos/{repo}/git/ref/heads/{clean_branch}",
             headers=self._headers(),
@@ -45,6 +62,93 @@ class GitHubPRClient:
         if resp.status_code == 200:
             return resp.json().get("object", {}).get("sha")
         return None
+
+    def create_branch(
+        self,
+        new_branch: str,
+        base_branch: str = "main",
+        *,
+        repo: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Crea una rama nueva a partir de base_branch si no existe todavía."""
+        target_repo = self._resolve_repo(repo)
+        clean_new = _clean_branch_name(new_branch)
+        clean_base = _clean_branch_name(base_branch) or "main"
+        if not clean_new:
+            raise ValueError("Se requiere un nombre válido para new_branch.")
+
+        with httpx.Client(timeout=20.0) as client:
+            base_sha = self._get_branch_sha(client, target_repo, clean_base)
+            if not base_sha:
+                raise RuntimeError(
+                    f"No se encontró la rama base '{clean_base}' en '{target_repo}' (verifica permisos de GH_TOKEN)."
+                )
+            existing_sha = self._get_branch_sha(client, target_repo, clean_new)
+            if existing_sha:
+                return {
+                    "status": "exists",
+                    "branch": clean_new,
+                    "sha": existing_sha,
+                }
+            create_ref = client.post(
+                f"{self.base_url}/repos/{target_repo}/git/refs",
+                headers=self._headers(),
+                json={"ref": f"refs/heads/{clean_new}", "sha": base_sha},
+            )
+            if create_ref.status_code not in (200, 201):
+                raise RuntimeError(
+                    f"No se pudo crear la rama '{clean_new}' ({create_ref.status_code}): {create_ref.text}"
+                )
+            data = create_ref.json() if create_ref.text else {}
+            return {
+                "status": "created",
+                "branch": clean_new,
+                "sha": (data.get("object") or {}).get("sha") or base_sha,
+            }
+
+    def upsert_file(
+        self,
+        path: str,
+        content: str,
+        message: str,
+        branch: str,
+        *,
+        repo: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Crea o actualiza un archivo en una rama específica vía Contents API."""
+        target_repo = self._resolve_repo(repo)
+        clean_path = _clean_repo_path(path)
+        clean_branch = _clean_branch_name(branch)
+        if not clean_path or not clean_branch:
+            raise ValueError("Se requieren path y branch válidos para upsert_file.")
+
+        encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        contents_url = f"{self.base_url}/repos/{target_repo}/contents/{clean_path}"
+
+        with httpx.Client(timeout=25.0) as client:
+            existing_sha: Optional[str] = None
+            get_resp = client.get(
+                contents_url,
+                headers=self._headers(),
+                params={"ref": clean_branch},
+            )
+            if get_resp.status_code == 200 and isinstance(get_resp.json(), dict):
+                existing_sha = get_resp.json().get("sha")
+
+            payload: Dict[str, Any] = {
+                "message": message,
+                "content": encoded,
+                "branch": clean_branch,
+            }
+            if existing_sha:
+                payload["sha"] = existing_sha
+
+            put_resp = client.put(contents_url, headers=self._headers(), json=payload)
+            if put_resp.status_code not in (200, 201):
+                raise RuntimeError(
+                    f"No se pudo escribir '{clean_path}' en '{clean_branch}' ({put_resp.status_code}): {put_resp.text}"
+                )
+            return put_resp.json()
 
     def _ensure_head_branch_with_diff(
         self,
@@ -56,8 +160,8 @@ class GitHubPRClient:
         body: str,
     ) -> None:
         """Garantiza que `head_branch` exista en GitHub y tenga al menos un commit distinto de `base_branch`."""
-        clean_head = head_branch.split(":", 1)[-1]
-        clean_base = base_branch.split(":", 1)[-1]
+        clean_head = _clean_branch_name(head_branch)
+        clean_base = _clean_branch_name(base_branch) or "main"
 
         base_sha = self._get_branch_sha(client, repo, clean_base)
         if not base_sha:
@@ -113,14 +217,15 @@ class GitHubPRClient:
         body: str,
     ) -> Dict[str, Any]:
         """Crea un Pull Request en el repositorio especificado, preparando la rama origen si es necesario."""
-        url = f"{self.base_url}/repos/{repo}/pulls"
-        clean_head = head_branch.split(":", 1)[-1]
-        clean_base = base_branch.split(":", 1)[-1]
+        target_repo = self._resolve_repo(repo)
+        url = f"{self.base_url}/repos/{target_repo}/pulls"
+        clean_head = _clean_branch_name(head_branch)
+        clean_base = _clean_branch_name(base_branch) or "main"
 
         with httpx.Client(timeout=30.0) as client:
             self._ensure_head_branch_with_diff(
                 client=client,
-                repo=repo,
+                repo=target_repo,
                 head_branch=clean_head,
                 base_branch=clean_base,
                 title=title,
@@ -155,9 +260,11 @@ class GitHubPRClient:
         inputs: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Dispara un workflow de GitHub Actions vía workflow_dispatch (ejecución remota sin bloqueo)."""
-        url = f"{self.base_url}/repos/{repo}/actions/workflows/{workflow_id}/dispatches"
+        target_repo = self._resolve_repo(repo)
+        clean_ref = _clean_branch_name(ref) or "main"
+        url = f"{self.base_url}/repos/{target_repo}/actions/workflows/{workflow_id}/dispatches"
         clean_inputs = {k: str(v) for k, v in (inputs or {}).items() if v is not None}
-        payload: Dict[str, Any] = {"ref": ref}
+        payload: Dict[str, Any] = {"ref": clean_ref}
         if clean_inputs:
             payload["inputs"] = clean_inputs
 
@@ -174,11 +281,11 @@ class GitHubPRClient:
 
         return {
             "status": "dispatched",
-            "repo": repo,
+            "repo": target_repo,
             "workflow_id": workflow_id,
-            "ref": ref,
+            "ref": clean_ref,
             "inputs": clean_inputs,
-            "actions_url": f"https://github.com/{repo}/actions/workflows/{workflow_id}",
+            "actions_url": f"https://github.com/{target_repo}/actions/workflows/{workflow_id}",
             "dispatched_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -190,7 +297,8 @@ class GitHubPRClient:
         limit: int = 5,
     ) -> List[Dict[str, Any]]:
         """Consulta las últimas ejecuciones del worker autónomo en GitHub Actions."""
-        url = f"{self.base_url}/repos/{repo}/actions/workflows/{workflow_id}/runs"
+        target_repo = self._resolve_repo(repo)
+        url = f"{self.base_url}/repos/{target_repo}/actions/workflows/{workflow_id}/runs"
         params = {"per_page": max(1, min(int(limit), 20))}
 
         with httpx.Client(timeout=15.0) as client:
